@@ -1,5 +1,10 @@
 # 변경 기록
 
+## 0.1.6 (2026-12-31)
+
+- RSI 6차: gate_graph.py에 플레이북 bash 명령의 CLI 플래그 AST 정적 교차 검증(INVALID_CLI_FLAG)과 실제 소스 단일 사용 모듈 차단(SINGLE_USE_MODULE) 추가
+- RSI 6차: gate_core_hygiene.py에 가짜 테스트(FAKE_TEST)·미구현 스텁(PLACEHOLDER_STUB)·서브에이전트 호스트 호환성 검사 추가, scaffold_plugin.py가 실행 가능한 계약 시험을 생성하도록 업그레이드
+
 ## 0.1.5 (2026-12-31)
 
 - RSI 5차: host_install.py의 --repo 상대 경로를 절대 경로로 정규화하고, 0.1.9 vs 0.1.10 캐시 버전 비교 시 발생하던 문자열 정렬 버그를 SemVer 숫자 정렬로 수정

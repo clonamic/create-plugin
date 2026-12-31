@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import re
+import shlex
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 if sys.version_info < (3, 12):
@@ -20,8 +23,76 @@ if sys.version_info < (3, 12):
 
 sys.dont_write_bytecode = True
 
-from lib.md_refs import extract_references
+from lib.md_refs import FENCE_RE, SHELL_SCRIPT_RE, extract_references
 from lib.report import Finding, build_report, emit_report, find_plugin_sources, plugin_root_from, rel_path
+
+CLI_FLAG_RE = re.compile(r"^--[a-z][a-z0-9-]*$")
+
+
+def _declared_cli_flags(py_file: Path) -> set[str]:
+    """Extract all `--flag` option names registered via add_argument(...) using AST."""
+    try:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    except SyntaxError:
+        return set()
+    flags: set[str] = {"--help"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--"):
+                    flags.add(arg.value)
+    return flags
+
+
+def _extract_shell_invocations(raw: str) -> list[tuple[str, list[str], int]]:
+    """Extract (scripts/<name>.py, [--flags], line) invocations from bash code fences."""
+    normalized = raw.replace("\r\n", "\n")
+    lines = normalized.split("\n")
+    out: list[tuple[str, list[str], int]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_lang = ""
+
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        m = FENCE_RE.match(line)
+        if m:
+            marker, lang = m.group(1), m.group(2).lower()
+            if not in_fence:
+                in_fence, fence_char, fence_len, fence_lang = True, marker[0], len(marker), lang
+            elif marker[0] == fence_char and len(marker) >= fence_len:
+                in_fence, fence_char, fence_len, fence_lang = False, "", 0, ""
+            idx += 1
+            continue
+
+        if in_fence and fence_lang in ("bash", "sh", "zsh", "shell"):
+            start_lineno = idx + 1
+            cmd_line = line
+            while cmd_line.rstrip().endswith("\\") and idx + 1 < len(lines):
+                idx += 1
+                cmd_line = cmd_line.rstrip()[:-1] + " " + lines[idx].strip()
+            sm = SHELL_SCRIPT_RE.search(cmd_line)
+            if sm:
+                script_rel = sm.group(1)
+                after = cmd_line[sm.end() :]
+                # Mask angle-bracket placeholders (<repo>, <install|update>) before splitting shell operators
+                after = re.sub(r"<[^>\n]+>", "PLACEHOLDER", after)
+                after = re.split(r"(?:&&|\|\||;|\s\|\s|\s>\s)", after, maxsplit=1)[0]
+                try:
+                    tokens = shlex.split(after)
+                except ValueError:
+                    tokens = after.split()
+                flags = []
+                for tok in tokens:
+                    if tok.startswith("--"):
+                        name = tok.split("=", 1)[0]
+                        if CLI_FLAG_RE.match(name):
+                            flags.append(name)
+                out.append((script_rel, flags, start_lineno))
+        idx += 1
+    return out
 
 
 def _imported_lib_modules(py_file: Path) -> set[str]:
@@ -117,10 +188,13 @@ def _check_plugin(plugin_dir: Path, repo: Path, findings: list[Finding]) -> dict
         )
 
     reachable_targets: set[Path] = set(routed_playbooks)
+    module_usage: Counter[Path] = Counter()
+    cli_flag_cache: dict[Path, set[str]] = {}
 
     for pb in sorted((plugin_dir / "playbooks").glob("*.md")) if (plugin_dir / "playbooks").is_dir() else []:
         stats["playbooks"] += 1
         pb_resolved = pb.resolve()
+        pb_raw = pb.read_text(encoding="utf-8")
         if pb_resolved not in routed_playbooks:
             findings.append(
                 Finding(
@@ -133,7 +207,8 @@ def _check_plugin(plugin_dir: Path, repo: Path, findings: list[Finding]) -> dict
                 )
             )
 
-        for hit in extract_references(pb.read_text(encoding="utf-8")):
+        pb_modules_seen: set[Path] = set()
+        for hit in extract_references(pb_raw):
             stats["references_checked"] += 1
             target_path = (plugin_dir / hit.target).resolve()
             if not target_path.exists():
@@ -162,6 +237,33 @@ def _check_plugin(plugin_dir: Path, repo: Path, findings: list[Finding]) -> dict
                 continue
             if pb_resolved in routed_playbooks:
                 reachable_targets.add(target_path)
+                if hit.target.startswith("modules/") and hit.target.endswith(".md"):
+                    pb_modules_seen.add(target_path)
+
+        for mod_p in pb_modules_seen:
+            module_usage[mod_p] += 1
+
+        # Cross-check bash CLI flags against the target script's AST add_argument declarations.
+        for script_rel, flags, lineno in _extract_shell_invocations(pb_raw):
+            script_path = (plugin_dir / script_rel).resolve()
+            if not script_path.is_file():
+                continue
+            if script_path not in cli_flag_cache:
+                cli_flag_cache[script_path] = _declared_cli_flags(script_path)
+            declared = cli_flag_cache[script_path]
+            if declared:
+                for flag in flags:
+                    if flag not in declared:
+                        findings.append(
+                            Finding(
+                                code="INVALID_CLI_FLAG",
+                                severity="error",
+                                file=rel_path(pb, repo),
+                                line=lineno,
+                                message=f"Playbook invokes `{script_rel}` with undeclared CLI flag `{flag}`.",
+                                fix=f"Use a valid flag from {sorted(declared)} or add `{flag}` to {script_rel}.",
+                            )
+                        )
 
     for folder, key in (("modules", "modules"), ("principles", "principles")):
         folder_path = plugin_dir / folder
@@ -179,6 +281,17 @@ def _check_plugin(plugin_dir: Path, repo: Path, findings: list[Finding]) -> dict
                         line=0,
                         message=f"{folder[:-1].capitalize()} file is not referenced by any routed playbook.",
                         fix=f"Reference `{folder}/{md_file.name}` from a routed playbook or delete the unused file.",
+                    )
+                )
+            elif folder == "modules" and len(routed_playbooks) >= 2 and module_usage[resolved] == 1:
+                findings.append(
+                    Finding(
+                        code="SINGLE_USE_MODULE",
+                        severity="error",
+                        file=rel_path(md_file, repo),
+                        line=0,
+                        message=f"Module 'modules/{md_file.name}' is referenced by only 1 routed playbook.",
+                        fix="Inline single-playbook steps into that playbook per principles/split-by-trigger-and-reuse.md.",
                     )
                 )
             for hit in extract_references(md_file.read_text(encoding="utf-8")):

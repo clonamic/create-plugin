@@ -502,8 +502,9 @@ def _check_plugin(
         stdlib = sys.stdlib_module_names | {"__future__"}
         for pyf in sorted(scripts_dir.rglob("*.py")):
             rel_p = rel_path(pyf, repo)
+            py_raw = pyf.read_text(encoding="utf-8")
             try:
-                tree = ast.parse(pyf.read_text(encoding="utf-8"), filename=rel_p)
+                tree = ast.parse(py_raw, filename=rel_p)
             except SyntaxError as exc:
                 findings.append(
                     Finding(
@@ -517,7 +518,19 @@ def _check_plugin(
                 )
                 continue
             for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
+                if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+                    if isinstance(node.exc.func, ast.Name) and node.exc.func.id == "NotImplementedError":
+                        findings.append(
+                            Finding(
+                                code="PLACEHOLDER_STUB",
+                                severity="error",
+                                file=rel_p,
+                                line=node.lineno,
+                                message="Unimplemented NotImplementedError stub left in gate/helper script.",
+                                fix="Implement the deterministic check before shipping.",
+                            )
+                        )
+                elif isinstance(node, ast.Import):
                     for alias in node.names:
                         top = alias.name.split(".", 1)[0]
                         if top not in stdlib and top not in local_mods:
@@ -545,7 +558,99 @@ def _check_plugin(
                             )
                         )
 
+    # Validate subagent definitions under agents/*.md for cross-host portability
+    agents_dir = plugin_dir / "agents"
+    allowed_agent_models = frozenset({"inherit", "flash_lite", "flash", "pro"})
+    if agents_dir.is_dir():
+        for ag in sorted(agents_dir.glob("*.md")):
+            metrics["markdown_files"] += 1
+            raw_ag = ag.read_text(encoding="utf-8")
+            fm_ag = parse_frontmatter(raw_ag)
+            rel_ag = rel_path(ag, repo)
+            if not fm_ag.has_frontmatter or fm_ag.error:
+                findings.append(
+                    Finding(
+                        code="INVALID_FRONTMATTER",
+                        severity="error",
+                        file=rel_ag,
+                        line=1,
+                        message=fm_ag.error or "Subagent definition missing YAML frontmatter.",
+                        fix="Add YAML frontmatter with `name`, `description`, and `model: inherit`.",
+                    )
+                )
+            else:
+                for key in ("name", "description"):
+                    if not fm_ag.meta.get(key):
+                        findings.append(
+                            Finding(
+                                code="MISSING_FRONTMATTER_KEY",
+                                severity="error",
+                                file=rel_ag,
+                                line=2,
+                                message=f"Subagent missing required frontmatter key '{key}'.",
+                                fix=f"Add `{key}: ...` to {rel_ag}.",
+                            )
+                        )
+                if "tools" in fm_ag.meta:
+                    findings.append(
+                        Finding(
+                            code="AGENT_FORBIDDEN_TOOLS_KEY",
+                            severity="error",
+                            file=rel_ag,
+                            line=2,
+                            message="Subagent frontmatter uses host-specific `tools:` key instead of portable `disallowedTools:`.",
+                            fix="Replace `tools:` with `disallowedTools:` and restate read-only limits in body prose.",
+                        )
+                    )
+                ag_model = fm_ag.meta.get("model")
+                if ag_model and ag_model not in allowed_agent_models:
+                    findings.append(
+                        Finding(
+                            code="AGENT_INVALID_MODEL",
+                            severity="error",
+                            file=rel_ag,
+                            line=2,
+                            message=f"Subagent model '{ag_model}' is not a portable alias ({sorted(allowed_agent_models)}).",
+                            fix="Set `model: inherit` and let the caller select concrete models.",
+                        )
+                    )
+            _scan_leakage(ag, repo, host_rx, model_rx, tool_rx, findings)
+
     return metrics
+
+
+def _check_fake_tests(repo: Path, findings: list[Finding]) -> None:
+    tests_dir = repo / "tests"
+    if not tests_dir.is_dir():
+        return
+    for tf in sorted(tests_dir.glob("test_*.py")):
+        rel_t = rel_path(tf, repo)
+        try:
+            tree = ast.parse(tf.read_text(encoding="utf-8"), filename=rel_t)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
+                stmts = [s for s in node.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str))]
+                if len(stmts) == 1 and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Call):
+                    call = stmts[0].value
+                    if (
+                        isinstance(call.func, ast.Attribute)
+                        and call.func.attr == "assertTrue"
+                        and len(call.args) == 1
+                        and isinstance(call.args[0], ast.Constant)
+                        and call.args[0].value is True
+                    ):
+                        findings.append(
+                            Finding(
+                                code="FAKE_TEST",
+                                severity="error",
+                                file=rel_t,
+                                line=node.lineno,
+                                message=f"Test '{node.name}' only asserts True without exercising real behavior.",
+                                fix="Replace with real clean-pass, mutation-fail, and error-path assertions.",
+                            )
+                        )
 
 
 def run(repo: Path) -> tuple[list[Finding], dict[str, object], bool]:
@@ -590,6 +695,7 @@ def run(repo: Path) -> tuple[list[Finding], dict[str, object], bool]:
         totals["markdown_files"] += sub["markdown_files"]
         totals["router_bytes"] = max(totals["router_bytes"], sub["router_bytes"])
         totals["router_lines"] = max(totals["router_lines"], sub["router_lines"])
+    _check_fake_tests(repo, findings)
     return findings, totals, False
 
 

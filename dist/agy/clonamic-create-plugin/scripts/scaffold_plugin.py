@@ -114,6 +114,7 @@ GATE_STUB = '''#!/usr/bin/env python3
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -123,7 +124,7 @@ if sys.version_info < (3, 12):
 
 sys.dont_write_bytecode = True
 
-from lib.report import Finding, build_report, emit_report, plugin_root_from
+from lib.report import Finding, build_report, emit_report, find_plugin_sources, plugin_root_from
 
 
 def run(repo: Path) -> tuple[list[Finding], dict[str, object], bool]:
@@ -142,8 +143,34 @@ def run(repo: Path) -> tuple[list[Finding], dict[str, object], bool]:
             {{}},
             True,
         )
-    # Replace placeholder check with deterministic domain assertions.
-    return [], {{"checked": True}}, False
+    findings: list[Finding] = []
+    sources = find_plugin_sources(repo)
+    if not sources:
+        findings.append(
+            Finding(
+                code="NO_PLUGIN_SOURCE",
+                severity="error",
+                file="source",
+                line=0,
+                message="No source/<plugin>/plugin.json found in repository.",
+                fix="Create source/<plugin>/plugin.json before running this gate.",
+            )
+        )
+    else:
+        for src in sources:
+            meta = json.loads((src / "plugin.json").read_text(encoding="utf-8"))
+            if not meta.get("name"):
+                findings.append(
+                    Finding(
+                        code="MISSING_PLUGIN_NAME",
+                        severity="error",
+                        file=f"source/{{src.name}}/plugin.json",
+                        line=1,
+                        message="plugin.json is missing required 'name'.",
+                        fix="Add a kebab-case 'name' field to plugin.json.",
+                    )
+                )
+    return findings, {{"plugins_checked": len(sources)}}, False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -160,6 +187,60 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+'''
+
+REAL_PILOT_TEST_TEMPLATE = '''"""Executable contract and mutation tests for {plugin_name} ({pilot_id})."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+SCRIPTS = REPO / "source" / "{plugin_name}" / "scripts"
+PILOT_SCRIPTS = {pilot_scripts!r}
+
+
+class PilotContractTests(unittest.TestCase):
+    def test_pilot_gates_pass_clean_repo(self) -> None:
+        for rel in PILOT_SCRIPTS:
+            proc = subprocess.run(
+                [sys.executable, str(REPO / "source" / "{plugin_name}" / rel), "--repo", str(REPO), "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["status"], "pass")
+            self.assertEqual(payload["findings"], [])
+
+    def test_pilot_gates_fail_empty_repo_and_error_missing_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel in PILOT_SCRIPTS:
+                script = REPO / "source" / "{plugin_name}" / rel
+                empty = subprocess.run(
+                    [sys.executable, str(script), "--repo", tmp, "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(empty.returncode, 1, empty.stdout + empty.stderr)
+                missing = subprocess.run(
+                    [sys.executable, str(script), "--repo", str(Path(tmp) / "does-not-exist"), "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(missing.returncode, 2, missing.stdout + missing.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
 '''
 
 
@@ -402,9 +483,17 @@ def run(
 
         tests_dir = target_repo / "tests"
         tests_dir.mkdir(parents=True, exist_ok=True)
+        pilot_scripts = [
+            step["script_path"]
+            for step in wf["steps"]
+            if step["script_gate"] and step.get("script_path")
+        ]
         (tests_dir / f"test_{pilot_id.replace('-', '_')}.py").write_text(
-            f'"""Pilot tests for {plugin["name"]} ({pilot_id})."""\n\nimport unittest\n\n'
-            f'class PilotTests(unittest.TestCase):\n    def test_placeholder(self) -> None:\n        self.assertTrue(True)\n',
+            REAL_PILOT_TEST_TEMPLATE.format(
+                plugin_name=plugin["name"],
+                pilot_id=pilot_id,
+                pilot_scripts=pilot_scripts,
+            ),
             encoding="utf-8",
         )
         created.append(f"tests/test_{pilot_id.replace('-', '_')}.py")
