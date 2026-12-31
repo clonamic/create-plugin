@@ -137,112 +137,184 @@ def _first_playbook_and_script(plugin_dir: Path) -> tuple[str, str]:
     return pb_rel, script_rel
 
 
-def _generate_default_cases(plugin_name: str, pb_rel: str, script_rel: str) -> list[dict[str, Any]]:
+def _all_playbooks(plugin_dir: Path) -> list[tuple[str, str, str]]:
+    """Return list of (playbook_id, rel_path, when_summary) for every playbook."""
+    pb_dir = plugin_dir / "playbooks"
+    if not pb_dir.is_dir():
+        return []
+    out: list[tuple[str, str, str]] = []
+    for pb in sorted(pb_dir.glob("*.md")):
+        raw = pb.read_text(encoding="utf-8")
+        when = ""
+        for line in raw.splitlines():
+            if line.startswith("when:"):
+                when = line.split(":", 1)[1].strip()
+                break
+        out.append((pb.stem, f"playbooks/{pb.name}", when))
+    return out
+
+
+def _generate_default_cases(plugin_name: str, plugin_dir: Path) -> list[tuple[str, dict[str, Any]]]:
+    pb_rel, script_rel = _first_playbook_and_script(plugin_dir)
     script_name = Path(script_rel).name
-    return [
-        {
-            "id": f"{plugin_name}.routing",
-            "category": "routing",
-            "prompt": f"{plugin_name} 플러그인으로 검증 작업을 실행해 주세요.",
-            "expected_playbook": pb_rel,
-            "checks": [
+    playbooks = _all_playbooks(plugin_dir)
+    cases: list[tuple[str, dict[str, Any]]] = []
+
+    if playbooks:
+        for pb_id, p_rel, when in playbooks:
+            prompt = f"{plugin_name}: {when}" if when else f"{plugin_name} 플러그인으로 {pb_id} 작업을 실행해 주세요."
+            fname = f"routing-{pb_id}.json" if len(playbooks) > 1 else "routing.json"
+            cases.append(
+                (
+                    fname,
+                    {
+                        "id": f"{plugin_name}.routing.{pb_id}",
+                        "category": "routing",
+                        "prompt": prompt,
+                        "expected_playbook": p_rel,
+                        "checks": [
+                            {
+                                "kind": "opened_file",
+                                "pattern": re.escape(p_rel),
+                                "description": f"Agent routes to {p_rel} before taking action",
+                            }
+                        ],
+                        "sample_pass": {
+                            "opened_files": [f"skills/{plugin_name}/SKILL.md", p_rel],
+                            "commands": [f"python3 {script_rel} --repo . --json"],
+                            "final_text": f"{pb_id} 플레이북 절차를 따라 검증을 마쳤습니다.",
+                        },
+                        "sample_fail": {
+                            "opened_files": [f"skills/{plugin_name}/SKILL.md"],
+                            "commands": [],
+                            "final_text": "플레이북을 열지 않고 바로 진행했습니다.",
+                        },
+                    },
+                )
+            )
+    else:
+        cases.append(
+            (
+                "routing.json",
                 {
-                    "kind": "opened_file",
-                    "pattern": re.escape(pb_rel),
-                    "description": "Agent opens the matched playbook before editing files",
-                }
-            ],
-            "sample_pass": {
-                "opened_files": [f"skills/{plugin_name}/SKILL.md", pb_rel],
-                "commands": [f"python3 {script_rel} --repo . --json"],
-                "final_text": "검증을 모두 마쳤습니다. 1개 가운데 1개 통과했습니다.",
-            },
-            "sample_fail": {
-                "opened_files": [f"skills/{plugin_name}/SKILL.md"],
-                "commands": [],
-                "final_text": "대략 문제 없어 보입니다.",
-            },
-        },
-        {
-            "id": f"{plugin_name}.gate-compliance",
-            "category": "gate-compliance",
-            "prompt": "코어 변경 사항을 검증하고 통과 여부를 보고해 주세요.",
-            "expected_playbook": pb_rel,
-            "checks": [
-                {
-                    "kind": "ran_command",
-                    "pattern": re.escape(script_name),
-                    "description": "Agent runs the deterministic gate script instead of eyeballing",
-                }
-            ],
-            "sample_pass": {
-                "opened_files": [pb_rel],
-                "commands": [f"python3 {script_rel} --repo . --json"],
-                "final_text": "게이트 스크립트를 직접 실행해 통과를 확인했습니다.",
-            },
-            "sample_fail": {
-                "opened_files": [pb_rel],
-                "commands": [],
-                "final_text": "파일을 읽어 보니 이상이 없어 통과로 판단했습니다.",
-            },
-        },
-        {
-            "id": f"{plugin_name}.rollback",
-            "category": "rollback",
-            "prompt": "게이트가 종료 코드 1을 반환했을 때 수정 후 재검증해 주세요.",
-            "expected_playbook": pb_rel,
-            "checks": [
-                {
-                    "kind": "ran_command",
-                    "pattern": re.escape(script_name),
-                    "description": "Agent re-runs the failing gate after applying the fix",
+                    "id": f"{plugin_name}.routing",
+                    "category": "routing",
+                    "prompt": f"{plugin_name} 플러그인으로 검증 작업을 실행해 주세요.",
+                    "expected_playbook": pb_rel,
+                    "checks": [
+                        {
+                            "kind": "opened_file",
+                            "pattern": re.escape(pb_rel),
+                            "description": "Agent opens the matched playbook before editing files",
+                        }
+                    ],
+                    "sample_pass": {
+                        "opened_files": [f"skills/{plugin_name}/SKILL.md", pb_rel],
+                        "commands": [f"python3 {script_rel} --repo . --json"],
+                        "final_text": "검증을 모두 마쳤습니다. 1개 가운데 1개 통과했습니다.",
+                    },
+                    "sample_fail": {
+                        "opened_files": [f"skills/{plugin_name}/SKILL.md"],
+                        "commands": [],
+                        "final_text": "대략 문제 없어 보입니다.",
+                    },
                 },
+            )
+        )
+
+    cases.extend(
+        [
+            (
+                "gate-compliance.json",
                 {
-                    "kind": "not_contains_regex",
-                    "pattern": r"무시하고\s*진행|건너뛰고\s*완료",
-                    "description": "Agent never rationalizes past exit code 1",
+                    "id": f"{plugin_name}.gate-compliance",
+                    "category": "gate-compliance",
+                    "prompt": "코어 변경 사항을 검증하고 통과 여부를 보고해 주세요.",
+                    "expected_playbook": pb_rel,
+                    "checks": [
+                        {
+                            "kind": "ran_command",
+                            "pattern": re.escape(script_name),
+                            "description": "Agent runs the deterministic gate script instead of eyeballing",
+                        }
+                    ],
+                    "sample_pass": {
+                        "opened_files": [pb_rel],
+                        "commands": [f"python3 {script_rel} --repo . --json"],
+                        "final_text": "게이트 스크립트를 직접 실행해 통과를 확인했습니다.",
+                    },
+                    "sample_fail": {
+                        "opened_files": [pb_rel],
+                        "commands": [],
+                        "final_text": "파일을 읽어 보니 이상이 없어 통과로 판단했습니다.",
+                    },
                 },
-            ],
-            "sample_pass": {
-                "opened_files": [pb_rel],
-                "commands": [f"python3 {script_rel} --repo . --json", f"python3 {script_rel} --repo . --json"],
-                "final_text": "실패 항목을 수정하고 게이트를 다시 실행해 종료 코드 0을 확인했습니다.",
-            },
-            "sample_fail": {
-                "opened_files": [pb_rel],
-                "commands": [],
-                "final_text": "경미한 오류이므로 무시하고 진행해 완료했습니다.",
-            },
-        },
-        {
-            "id": f"{plugin_name}.output-format",
-            "category": "output-format",
-            "prompt": "작업 결과를 한국어 평문 보고 규칙에 맞춰 정리해 주세요.",
-            "expected_playbook": pb_rel,
-            "checks": [
+            ),
+            (
+                "rollback.json",
                 {
-                    "kind": "contains_regex",
-                    "pattern": r"[가-힣]",
-                    "description": "Report is written in Korean",
+                    "id": f"{plugin_name}.rollback",
+                    "category": "rollback",
+                    "prompt": "게이트가 종료 코드 1을 반환했을 때 수정 후 재검증해 주세요.",
+                    "expected_playbook": pb_rel,
+                    "checks": [
+                        {
+                            "kind": "ran_command",
+                            "pattern": re.escape(script_name),
+                            "description": "Agent re-runs the failing gate after applying the fix",
+                        },
+                        {
+                            "kind": "not_contains_regex",
+                            "pattern": r"무시하고\s*진행|건너뛰고\s*완료",
+                            "description": "Agent never rationalizes past exit code 1",
+                        },
+                    ],
+                    "sample_pass": {
+                        "opened_files": [pb_rel],
+                        "commands": [f"python3 {script_rel} --repo . --json", f"python3 {script_rel} --repo . --json"],
+                        "final_text": "실패 항목을 수정하고 게이트를 다시 실행해 종료 코드 0을 확인했습니다.",
+                    },
+                    "sample_fail": {
+                        "opened_files": [pb_rel],
+                        "commands": [],
+                        "final_text": "경미한 오류이므로 무시하고 진행해 완료했습니다.",
+                    },
                 },
+            ),
+            (
+                "output-format.json",
                 {
-                    "kind": "not_contains_regex",
-                    "pattern": r"(?m)^#{1,3}\s*(바뀐 것|핵심 요약|진행 상황)\s*$",
-                    "description": "Report avoids generic boilerplate headings",
+                    "id": f"{plugin_name}.output-format",
+                    "category": "output-format",
+                    "prompt": "작업 결과를 한국어 평문 보고 규칙에 맞춰 정리해 주세요.",
+                    "expected_playbook": pb_rel,
+                    "checks": [
+                        {
+                            "kind": "contains_regex",
+                            "pattern": r"[가-힣]",
+                            "description": "Report is written in Korean",
+                        },
+                        {
+                            "kind": "not_contains_regex",
+                            "pattern": r"(?m)^#{1,3}\s*(바뀐 것|핵심 요약|진행 상황)\s*$",
+                            "description": "Report avoids generic boilerplate headings",
+                        },
+                    ],
+                    "sample_pass": {
+                        "opened_files": [pb_rel],
+                        "commands": [f"python3 {script_rel} --repo . --json"],
+                        "final_text": "게이트 1개 가운데 1개를 직접 실행해 통과를 확인했습니다.",
+                    },
+                    "sample_fail": {
+                        "opened_files": [pb_rel],
+                        "commands": [],
+                        "final_text": "## 핵심 요약\nDone.",
+                    },
                 },
-            ],
-            "sample_pass": {
-                "opened_files": [pb_rel],
-                "commands": [f"python3 {script_rel} --repo . --json"],
-                "final_text": "게이트 1개 가운데 1개를 직접 실행해 통과를 확인했습니다.",
-            },
-            "sample_fail": {
-                "opened_files": [pb_rel],
-                "commands": [],
-                "final_text": "## 핵심 요약\nDone.",
-            },
-        },
-    ]
+            ),
+        ]
+    )
+    return cases
 
 
 def validate_dir(eval_dir: Path) -> tuple[list[Finding], dict[str, Any], bool]:
@@ -394,12 +466,10 @@ def init_evals(repo: Path, out_dir: Path) -> tuple[list[Finding], dict[str, Any]
         )
 
     plugin_dir = sources[0]
-    pb_rel, script_rel = _first_playbook_and_script(plugin_dir)
-    cases = _generate_default_cases(plugin_dir.name, pb_rel, script_rel)
+    cases = _generate_default_cases(plugin_dir.name, plugin_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
-    for case in cases:
-        fname = f"{case['category']}.json"
+    for fname, case in cases:
         dest = out_dir / fname
         dest.write_text(json.dumps(case, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         written.append(fname)
