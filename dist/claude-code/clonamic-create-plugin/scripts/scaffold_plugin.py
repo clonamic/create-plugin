@@ -108,6 +108,120 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
 
+GATE_SCHEMA_STUB = '''#!/usr/bin/env python3
+"""Deterministic schema-backed gate script: {script_name}."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+if sys.version_info < (3, 12):
+    sys.exit("{script_name} requires Python 3.12+.")
+
+sys.dont_write_bytecode = True
+
+from lib.report import Finding, build_report, emit_report, find_plugin_sources, plugin_root_from
+from lib.schema_check import load_schema, validate_data
+
+
+def run(repo: Path, *, input_json: Path | None = None) -> tuple[list[Finding], dict[str, object], bool]:
+    if not repo.is_dir():
+        return (
+            [
+                Finding(
+                    code="REPO_NOT_FOUND",
+                    severity="error",
+                    file=str(repo),
+                    line=0,
+                    message=f"Target repository not found: {{repo}}",
+                    fix="Pass a valid directory via --repo.",
+                )
+            ],
+            {{}},
+            True,
+        )
+    findings: list[Finding] = []
+    schema_file = plugin_root_from(__file__) / {schema_rel!r}
+    if not schema_file.is_file():
+        return (
+            [
+                Finding(
+                    code="SCHEMA_MISSING",
+                    severity="error",
+                    file={schema_rel!r},
+                    line=0,
+                    message=f"Declared contract schema missing: {{schema_file}}",
+                    fix="Restore the declared schema JSON under schemas/.",
+                )
+            ],
+            {{}},
+            True,
+        )
+    schema = load_schema(schema_file)
+    sources = find_plugin_sources(repo)
+    if not sources:
+        findings.append(
+            Finding(
+                code="NO_PLUGIN_SOURCE",
+                severity="error",
+                file="source",
+                line=0,
+                message="No source/<plugin>/plugin.json found in repository.",
+                fix="Create source/<plugin>/plugin.json before running this gate.",
+            )
+        )
+    if input_json is not None:
+        if not input_json.is_file():
+            return (
+                [
+                    Finding(
+                        code="INPUT_NOT_FOUND",
+                        severity="error",
+                        file=str(input_json),
+                        line=0,
+                        message=f"Input JSON not found: {{input_json}}",
+                        fix="Pass an existing JSON file via --input.",
+                    )
+                ],
+                {{}},
+                True,
+            )
+        data = json.loads(input_json.read_text(encoding="utf-8"))
+        for v in validate_data(data, schema):
+            findings.append(
+                Finding(
+                    code="CONTRACT_SCHEMA_VIOLATION",
+                    severity="error",
+                    file=str(input_json),
+                    line=1,
+                    message=f"{{v.path}}: {{v.message}}",
+                    fix=f"Align {{input_json}} with {schema_rel}.",
+                )
+            )
+    return findings, {{"plugins_checked": len(sources), "schema": {schema_rel!r}}}, False
+
+
+def main(argv: list[str] | None = None) -> int:
+    started = time.perf_counter()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", type=Path, default=Path.cwd())
+    parser.add_argument("--input", type=Path, default=None, help="Optional JSON artifact to validate against contract schema")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    findings, metrics, err = run(args.repo, input_json=args.input)
+    report = build_report("{gate_name}", args.repo, findings, metrics, started, error_mode=err)
+    schema = plugin_root_from(__file__) / "schemas" / "gate-report.schema.json"
+    return emit_report(report, as_json=args.json, schema_path=schema)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
 GATE_STUB = '''#!/usr/bin/env python3
 """Deterministic gate script: {script_name}."""
 
@@ -482,10 +596,17 @@ def _write_workflow_assets(
             sc = plugin_dir / step["script_path"]
             if not sc.exists():
                 sc.parent.mkdir(parents=True, exist_ok=True)
-                sc.write_text(
-                    GATE_STUB.format(script_name=sc.name, gate_name=sc.stem),
-                    encoding="utf-8",
-                )
+                sch_rel = step.get("schema_path")
+                if sch_rel and sch_rel != "schemas/gate-report.schema.json":
+                    sc.write_text(
+                        GATE_SCHEMA_STUB.format(script_name=sc.name, gate_name=sc.stem, schema_rel=sch_rel),
+                        encoding="utf-8",
+                    )
+                else:
+                    sc.write_text(
+                        GATE_STUB.format(script_name=sc.name, gate_name=sc.stem),
+                        encoding="utf-8",
+                    )
                 created.append(step["script_path"])
 
 
@@ -542,7 +663,23 @@ def run(
         (target_repo / "LICENSE").write_text(MIT_LICENSE.format(author=plugin["author"]), encoding="utf-8")
         (target_repo / ".gitignore").write_text(DEFAULT_GITIGNORE, encoding="utf-8")
         (target_repo / "CHANGELOG.md").write_text(f"# 변경 기록\n\n## {plugin['version']}\n\n- 초기 파일럿 구성.\n", encoding="utf-8")
-        (target_repo / "README.md").write_text(f"# {plugin['name']}\n\n{plugin['summary']}\n", encoding="utf-8")
+        wf_table = "\n".join(
+            f"| `{w['id']}` | {w['title']} | {w['trigger']} |"
+            for w in blueprint["workflows"]
+        )
+        readme_text = (
+            f"# {plugin['name']}\n\n"
+            f"{plugin['summary']}\n\n"
+            "## 워크플로\n\n"
+            "| ID | 이름 | 호출 조건 |\n"
+            "|---|---|---|\n"
+            f"{wf_table}\n\n"
+            "## 검증\n\n"
+            "```bash\n"
+            "python3 -m unittest discover -s tests -v\n"
+            "```\n"
+        )
+        (target_repo / "README.md").write_text(readme_text, encoding="utf-8")
         created.extend(["VERSION", "LICENSE", ".gitignore", "CHANGELOG.md", "README.md"])
 
         own_root = plugin_root_from(__file__)

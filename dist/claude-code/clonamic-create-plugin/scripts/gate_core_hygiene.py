@@ -9,18 +9,74 @@ Exit codes:
 
 from __future__ import annotations
 
-import argparse
-import ast
-import json
-import re
+import os
 import sys
-import time
-from pathlib import Path
 
 if sys.version_info < (3, 12):
     sys.exit("gate_core_hygiene.py requires Python 3.12+.")
 
 sys.dont_write_bytecode = True
+
+
+def _fast_exec_rust_if_cli() -> None:
+    """Zero-import fast path: replace process with native Rust binary before loading ast/argparse."""
+    if __name__ != "__main__" or sys.platform == "win32" or os.environ.get("CLONAMIC_NO_RUST") == "1":
+        return
+    argv = sys.argv[1:]
+    explicit: str | None = None
+    repo_arg: str | None = None
+    as_json = False
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--rust-bin" and i + 1 < len(argv):
+            explicit = argv[i + 1]
+            i += 2
+        elif tok.startswith("--rust-bin="):
+            explicit = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--repo" and i + 1 < len(argv):
+            repo_arg = argv[i + 1]
+            i += 2
+        elif tok.startswith("--repo="):
+            repo_arg = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--json":
+            as_json = True
+            i += 1
+        elif tok in ("-h", "--help"):
+            return
+        else:
+            return
+    candidates: list[str] = []
+    if explicit:
+        candidates.append(explicit)
+    env_bin = os.environ.get("CLONAMIC_GATE_HYGIENE_BIN")
+    if env_bin:
+        candidates.append(env_bin)
+    mach = os.uname().machine.lower() if hasattr(os, "uname") else ""
+    if mach:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        plugin_root = os.path.dirname(script_dir)
+        candidates.append(os.path.join(plugin_root, "bin", f"{sys.platform}-{mach}", "clonamic-gate-hygiene"))
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            cmd = [cand, "--repo", repo_arg or os.getcwd()]
+            if as_json:
+                cmd.append("--json")
+            os.execv(cand, cmd)
+
+
+_fast_exec_rust_if_cli()
+
+import argparse
+import ast
+import json
+import platform
+import re
+import subprocess
+import time
+from pathlib import Path
 
 from lib.md_refs import parse_frontmatter, prose_lines_without_fences
 from lib.report import Finding, build_report, emit_report, find_plugin_sources, plugin_root_from, rel_path
@@ -29,6 +85,10 @@ NAME_RE = re.compile(r"^[a-z0-9-]+$")
 RESERVED_PREFIXES = ("claude-", "anthropic-", "cc-plugin-")
 ROUTER_STEP_RE = re.compile(r"^\s*#{2,3}\s+S\d+\b")
 PLAYBOOK_STEP_HEADING_RE = re.compile(r"^##\s+(S\d+)\b.*$")
+HOME_PATH_RE = re.compile(
+    r"(?:(?:/" + r"Users|/" + r"home)/[A-Za-z0-9._-]+/|[A-Za-z]:\\" + r"Users\\[A-Za-z0-9._-]+\\)"
+)
+SUBPROCESS_FUNCS = frozenset({"run", "Popen", "call", "check_call", "check_output"})
 
 DEFAULT_FORBIDDEN_HOSTS = (
     "claude-code",
@@ -191,6 +251,31 @@ def _iter_stmts(root: ast.AST):
             children = getattr(node, attr, None)
             if children:
                 stack.extend(children)
+
+
+def _iter_calls_in_tree(tree: ast.AST):
+    """Yield ast.Call nodes for security invariant checks (shell=True, os.system, eval/exec)."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            yield node
+
+
+def _scan_home_paths(file_path: Path, repo: Path, findings: list[Finding]) -> None:
+    raw = file_path.read_text(encoding="utf-8", errors="replace")
+    rel = rel_path(file_path, repo)
+    for lineno, line in enumerate(raw.replace("\r\n", "\n").splitlines(), start=1):
+        m = HOME_PATH_RE.search(line)
+        if m:
+            findings.append(
+                Finding(
+                    code="HARDCODED_HOME_PATH",
+                    severity="error",
+                    file=rel,
+                    line=lineno,
+                    message=f"Machine-local home path '{m.group(0)}' hardcoded inside portable plugin source.",
+                    fix="Resolve paths relative to Path(__file__), --repo, or Path.home() / environment variables.",
+                )
+            )
 
 
 def _check_plugin(
@@ -587,6 +672,7 @@ def _check_plugin(
         for pyf in py_files_to_check:
             rel_p = rel_path(pyf, repo)
             py_raw = pyf.read_text(encoding="utf-8")
+            _scan_home_paths(pyf, repo, findings)
             try:
                 tree = ast.parse(py_raw, filename=rel_p)
             except SyntaxError as exc:
@@ -647,6 +733,55 @@ def _check_plugin(
                                 fix="Replace with Python standard library or move behind an explicit external runtime.",
                             )
                         )
+            # Security invariants: forbid shell=True, os.system/popen, and bare eval()/exec()
+            if (
+                "shell=" in py_raw
+                or "system(" in py_raw
+                or "popen(" in py_raw
+                or "eval(" in py_raw
+                or "exec(" in py_raw
+            ):
+                for call in _iter_calls_in_tree(tree):
+                    if isinstance(call.func, ast.Name) and call.func.id in ("eval", "exec"):
+                        findings.append(
+                            Finding(
+                                code="UNSAFE_EVAL_EXEC",
+                                severity="error",
+                                file=rel_p,
+                                line=call.lineno,
+                                message=f"Forbidden dynamic code execution `{call.func.id}(...)` in plugin script.",
+                                fix="Replace dynamic eval/exec with explicit safe parsing (json.loads, ast.literal_eval, or dispatch table).",
+                            )
+                        )
+                    elif isinstance(call.func, ast.Attribute):
+                        if (
+                            isinstance(call.func.value, ast.Name)
+                            and call.func.value.id == "os"
+                            and call.func.attr in ("system", "popen")
+                        ):
+                            findings.append(
+                                Finding(
+                                    code="SHELL_INJECTION_RISK",
+                                    severity="error",
+                                    file=rel_p,
+                                    line=call.lineno,
+                                    message=f"Forbidden shell call `os.{call.func.attr}(...)` risks command injection.",
+                                    fix="Use subprocess.run([...], shell=False) with an explicit argument list.",
+                                )
+                            )
+                        elif call.func.attr in SUBPROCESS_FUNCS:
+                            for kw in call.keywords:
+                                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                                    findings.append(
+                                        Finding(
+                                            code="SHELL_INJECTION_RISK",
+                                            severity="error",
+                                            file=rel_p,
+                                            line=call.lineno,
+                                            message=f"`{call.func.attr}(..., shell=True)` risks shell command injection.",
+                                            fix="Pass an explicit argv list with shell=False.",
+                                        )
+                                    )
 
     # Validate subagent definitions under agents/*.md for cross-host portability
     agents_dir = plugin_dir / "agents"
@@ -706,6 +841,15 @@ def _check_plugin(
                     )
             _scan_leakage(ag, repo, host_rx, model_rx, tool_rx, findings)
 
+    # Scan markdown files inside plugin core for machine-local home paths
+    for md_sub in ("skills", "playbooks", "modules", "principles", "agents"):
+        sub_dir = plugin_dir / md_sub
+        if sub_dir.is_dir():
+            for mdf in sorted(sub_dir.rglob("*.md")):
+                _scan_home_paths(mdf, repo, findings)
+    if always_on_file.is_file():
+        _scan_home_paths(always_on_file, repo, findings)
+
     return metrics
 
 
@@ -762,7 +906,54 @@ def _check_fake_tests(repo: Path, findings: list[Finding]) -> None:
                 )
 
 
-def run(repo: Path) -> tuple[list[Finding], dict[str, object], bool]:
+def _resolve_rust_bin(explicit: Path | None) -> Path | None:
+    if os.environ.get("CLONAMIC_NO_RUST") == "1":
+        return None
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(explicit)
+    env_bin = os.environ.get("CLONAMIC_GATE_HYGIENE_BIN")
+    if env_bin:
+        candidates.append(Path(env_bin))
+    plat = f"{sys.platform}-{platform.machine().lower()}"
+    exe = "clonamic-gate-hygiene.exe" if sys.platform == "win32" else "clonamic-gate-hygiene"
+    candidates.append(plugin_root_from(__file__) / "bin" / plat / exe)
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def run(repo: Path, *, rust_bin: Path | None = None) -> tuple[list[Finding], dict[str, object], bool]:
+    native = _resolve_rust_bin(rust_bin)
+    if native is not None:
+        proc = subprocess.run(
+            [str(native), "--repo", str(repo), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode in (0, 1, 2) and proc.stdout.strip():
+            try:
+                payload = json.loads(proc.stdout)
+                findings = [
+                    Finding(
+                        code=f["code"],
+                        severity=f["severity"],
+                        file=f["file"],
+                        line=int(f["line"]),
+                        message=f["message"],
+                        fix=f["fix"],
+                    )
+                    for f in payload.get("findings", [])
+                ]
+                err_mode = proc.returncode == 2
+                metrics = dict(payload.get("metrics", {}))
+                metrics["engine"] = "rust"
+                return findings, metrics, err_mode
+            except (json.JSONDecodeError, KeyError, TypeError):
+                pass
+
     if not repo.is_dir():
         return (
             [
@@ -792,18 +983,24 @@ def run(repo: Path) -> tuple[list[Finding], dict[str, object], bool]:
                     fix="Create source/<plugin>/plugin.json.",
                 )
             ],
-            {"plugins": 0},
+            {"engine": "python", "plugins": 0},
             False,
         )
 
     host_rx, model_rx, tool_rx = _collect_forbidden(repo)
     findings: list[Finding] = []
-    totals = {"plugins": len(sources), "markdown_files": 0, "router_bytes": 0, "router_lines": 0}
+    totals: dict[str, object] = {
+        "engine": "python",
+        "plugins": len(sources),
+        "markdown_files": 0,
+        "router_bytes": 0,
+        "router_lines": 0,
+    }
     for plugin_dir in sources:
         sub = _check_plugin(plugin_dir, repo, host_rx, model_rx, tool_rx, findings)
-        totals["markdown_files"] += sub["markdown_files"]
-        totals["router_bytes"] = max(totals["router_bytes"], sub["router_bytes"])
-        totals["router_lines"] = max(totals["router_lines"], sub["router_lines"])
+        totals["markdown_files"] = int(totals["markdown_files"]) + sub["markdown_files"]
+        totals["router_bytes"] = max(int(totals["router_bytes"]), sub["router_bytes"])
+        totals["router_lines"] = max(int(totals["router_lines"]), sub["router_lines"])
     _check_fake_tests(repo, findings)
     return findings, totals, False
 
@@ -812,10 +1009,26 @@ def main(argv: list[str] | None = None) -> int:
     started = time.perf_counter()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="Target plugin repository root")
+    parser.add_argument(
+        "--rust-bin",
+        type=Path,
+        default=None,
+        help="Optional native Rust clonamic-gate-hygiene binary path",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON conforming to gate-report.schema.json")
     args = parser.parse_args(argv)
 
-    findings, metrics, err = run(args.repo)
+    if argv is None:
+        native = _resolve_rust_bin(args.rust_bin)
+        if native is not None:
+            cmd = [str(native), "--repo", str(args.repo)]
+            if args.json:
+                cmd.append("--json")
+            if sys.platform != "win32":
+                os.execv(str(native), cmd)
+            return subprocess.run(cmd, check=False).returncode
+
+    findings, metrics, err = run(args.repo, rust_bin=args.rust_bin)
     report = build_report("gate_core_hygiene", args.repo, findings, metrics, started, error_mode=err)
     schema = plugin_root_from(__file__) / "schemas" / "gate-report.schema.json"
     return emit_report(report, as_json=args.json, schema_path=schema)

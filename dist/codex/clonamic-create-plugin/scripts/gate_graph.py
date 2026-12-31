@@ -20,7 +20,7 @@ sys.dont_write_bytecode = True
 
 def _fast_exec_rust_if_cli() -> None:
     """Zero-import fast path: replace process with native Rust binary before loading ast/argparse."""
-    if __name__ != "__main__" or sys.platform == "win32":
+    if __name__ != "__main__" or sys.platform == "win32" or os.environ.get("CLONAMIC_NO_RUST") == "1":
         return
     argv = sys.argv[1:]
     explicit: str | None = None
@@ -514,6 +514,8 @@ def _check_plugin(plugin_dir: Path, repo: Path, findings: list[Finding]) -> dict
 
 
 def _resolve_rust_bin(explicit: Path | None) -> Path | None:
+    if os.environ.get("CLONAMIC_NO_RUST") == "1":
+        return None
     candidates: list[Path] = []
     if explicit is not None:
         candidates.append(explicit)

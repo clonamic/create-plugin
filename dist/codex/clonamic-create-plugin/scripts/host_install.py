@@ -89,13 +89,30 @@ def _detect_installed_version(host_cfg: dict[str, Any], plugin_name: str) -> str
         return None
 
     if method == "grok-folder":
-        mf = Path.home() / ".grok" / "installed-plugins" / plugin_name / manifest_rel
-        if mf.is_file():
+        grok_home = Path(os.environ.get("GROK_HOME", "~/.grok")).expanduser()
+        inst_root = grok_home / "installed-plugins"
+        if not inst_root.is_dir():
+            return None
+        found_versions: list[str] = []
+        # Grok Build installs into hashed dirs like `<plugin>-<8hex>/` as well as `<plugin>/`.
+        for cand_dir in sorted(inst_root.iterdir()):
+            if not cand_dir.is_dir():
+                continue
+            mf = cand_dir / manifest_rel
+            if not mf.is_file():
+                continue
             try:
-                return json.loads(mf.read_text(encoding="utf-8")).get("version")
+                mdata = json.loads(mf.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
-                return "corrupt"
-        return None
+                if cand_dir.name == plugin_name or cand_dir.name.startswith(f"{plugin_name}-"):
+                    found_versions.append("corrupt")
+                continue
+            if mdata.get("name") == plugin_name and isinstance(mdata.get("version"), str):
+                found_versions.append(mdata["version"])
+        if not found_versions:
+            return None
+        valid_vers = [v for v in found_versions if v != "corrupt"]
+        return sorted(valid_vers, key=_semver_key)[-1] if valid_vers else "corrupt"
 
     return None
 
