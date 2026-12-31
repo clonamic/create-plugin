@@ -432,7 +432,7 @@ def validate_dir(eval_dir: Path) -> tuple[list[Finding], dict[str, Any], bool]:
     return findings, {"cases": len(case_files), "categories": sorted(categories)}, False
 
 
-def init_evals(repo: Path, out_dir: Path) -> tuple[list[Finding], dict[str, Any], bool]:
+def init_evals(repo: Path, out_dir: Path, *, plugin_filter: str | None = None) -> tuple[list[Finding], dict[str, Any], bool]:
     if not repo.is_dir():
         return (
             [
@@ -465,19 +465,43 @@ def init_evals(repo: Path, out_dir: Path) -> tuple[list[Finding], dict[str, Any]
             False,
         )
 
-    plugin_dir = sources[0]
-    cases = _generate_default_cases(plugin_dir.name, plugin_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    written: list[str] = []
-    for fname, case in cases:
-        dest = out_dir / fname
-        dest.write_text(json.dumps(case, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        written.append(fname)
+    if plugin_filter:
+        selected = [p for p in sources if p.name == plugin_filter]
+        if not selected:
+            return (
+                [
+                    Finding(
+                        code="UNKNOWN_PLUGIN",
+                        severity="error",
+                        file="source",
+                        line=0,
+                        message=f"Plugin '{plugin_filter}' not found under source/ ({[p.name for p in sources]}).",
+                        fix="Pass an existing plugin directory name via --plugin.",
+                    )
+                ],
+                {},
+                False,
+            )
+    else:
+        selected = sources
 
-    runner = out_dir / "eval_runner.py"
-    runner.write_text(EVAL_RUNNER_SRC, encoding="utf-8")
-    written.append("eval_runner.py")
-    return [], {"plugin": plugin_dir.name, "out": str(out_dir), "written": written}, False
+    multi = len(selected) > 1
+    written: list[str] = []
+    plugins_done: list[str] = []
+    for plugin_dir in selected:
+        target_out = (out_dir / plugin_dir.name) if multi else out_dir
+        cases = _generate_default_cases(plugin_dir.name, plugin_dir)
+        target_out.mkdir(parents=True, exist_ok=True)
+        for fname, case in cases:
+            dest = target_out / fname
+            dest.write_text(json.dumps(case, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            written.append(f"{plugin_dir.name}/{fname}" if multi else fname)
+        runner = target_out / "eval_runner.py"
+        runner.write_text(EVAL_RUNNER_SRC, encoding="utf-8")
+        written.append(f"{plugin_dir.name}/eval_runner.py" if multi else "eval_runner.py")
+        plugins_done.append(plugin_dir.name)
+
+    return [], {"plugin": plugins_done[0], "plugins": plugins_done, "out": str(out_dir), "written": written}, False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -487,13 +511,14 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--init", action="store_true", help="Scaffold eval cases and deterministic runner")
     mode.add_argument("--validate", type=Path, help="Validate an eval directory against eval-case.schema.json")
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="Target plugin repository (for --init)")
+    parser.add_argument("--plugin", type=str, default=None, help="Optional plugin name in a multi-plugin monorepo")
     parser.add_argument("--out", type=Path, default=None, help="Output eval directory (for --init)")
     parser.add_argument("--json", action="store_true", help="Emit JSON conforming to gate-report.schema.json")
     args = parser.parse_args(argv)
 
     if args.init:
         out_dir = args.out or (args.repo / "tests" / "evals")
-        findings, metrics, err = init_evals(args.repo, out_dir)
+        findings, metrics, err = init_evals(args.repo, out_dir, plugin_filter=args.plugin)
         target = out_dir
     else:
         findings, metrics, err = validate_dir(args.validate)

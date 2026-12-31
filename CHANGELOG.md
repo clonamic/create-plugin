@@ -1,5 +1,10 @@
 # 변경 기록
 
+## 0.1.13 (2027-01-01)
+
+- RSI 13차: hosts/opencode/index.js에 session.step.*·session.deleted 이벤트 구독 기반 Stop 훅 실행을 구현해 5개 훅 모드(session-start·prompt-submit·stop·pre-tool·post-tool) 전체 런타임 완비
+- RSI 13차: scaffold_eval.py의 다중 플러그인 sources[0] 하드코딩 결함을 수정(--plugin 필터 및 모노레포 전 플러그인 자동 스캐폴딩)하고, host_install.py의 모노레포 마켓플레이스 중복 등록을 제거(67/67 통과)
+
 ## 0.1.12 (2027-01-01)
 
 - RSI 12차: 공용 모듈 4종과 판단 원칙 7종 전체를 7축 설계 명세·안티패턴 대조표·풀스택 래퍼 규격·호스트 함정 체크리스트·AST 문장 스캔 성능 패턴·통과/실패 사례로 전면 심화 개편

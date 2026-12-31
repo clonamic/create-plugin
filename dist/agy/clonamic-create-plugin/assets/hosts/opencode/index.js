@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_TIMEOUT_MS = 15_000;
+const MAX_STEP_BYTES = 256 * 1024;
 const HOOK_MODES = {
   SessionStart: "session-start",
   Prompt: "prompt-submit",
@@ -282,9 +283,71 @@ export default {
       );
     }
 
+    const controller = new AbortController();
+    const steps = new Map();
+    const pendingStops = new Set();
+    let consuming = Promise.resolve();
+
+    if (hookModes.has("stop") && typeof ctx.event?.subscribe === "function") {
+      const types = [
+        "session.deleted",
+        "session.step.started",
+        "session.tool.called",
+        "session.text.ended",
+        "session.step.ended",
+      ];
+      const myDir = ctx.location?.directory;
+      consuming = (async () => {
+        try {
+          for await (const ev of ctx.event.subscribe({ types, signal: controller.signal })) {
+            if (controller.signal.aborted) break;
+            if (ev?.location?.directory && myDir && ev.location.directory !== myDir) continue;
+            const sid = ev?.data?.sessionID || ev?.sessionID;
+            if (!sid) continue;
+            if (ev.type === "session.deleted") {
+              steps.delete(sid);
+              startedSessions.delete(sid);
+              continue;
+            }
+            if (ev.type === "session.step.started") {
+              steps.set(sid, { text: "", bytes: 0 });
+            } else if (ev.type === "session.tool.called") {
+              steps.delete(sid);
+            } else if (ev.type === "session.text.ended") {
+              const step = steps.get(sid);
+              const text = ev?.data?.text;
+              if (step && typeof text === "string" && step.bytes <= MAX_STEP_BYTES) {
+                step.bytes += Buffer.byteLength(text);
+                step.text = step.bytes <= MAX_STEP_BYTES ? step.text + text : "";
+              }
+            } else if (ev.type === "session.step.ended") {
+              const step = steps.get(sid);
+              steps.delete(sid);
+              if (step && ev?.data?.finish === "stop") {
+                const task = runHookScript("stop", {
+                  session_id: sid,
+                  last_assistant_message: step.text,
+                });
+                pendingStops.add(task);
+                task.finally(() => pendingStops.delete(task));
+              }
+            }
+          }
+        } catch {
+          // Subscription ended or aborted during shutdown.
+        }
+      })();
+    }
+
     return async () => {
+      controller.abort();
+      await Promise.allSettled([
+        consuming,
+        ...pendingStops,
+        ...registrations.map((reg) => reg?.dispose?.()),
+      ]);
+      steps.clear();
       startedSessions.clear();
-      await Promise.allSettled(registrations.map((reg) => reg?.dispose?.()));
     };
   },
 };

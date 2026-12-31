@@ -105,6 +105,9 @@ def _plan_for_host(
     host_cfg: dict[str, Any],
     plugin_name: str,
     action: str,
+    *,
+    is_first_plugin: bool = True,
+    is_last_plugin: bool = True,
 ) -> dict[str, Any]:
     host_id = host_cfg["host"]
     method = host_cfg["install"]["method"]
@@ -118,40 +121,33 @@ def _plan_for_host(
 
     if method == "marketplace" and host_id == "claude-code":
         if action == "install":
-            commands = [
-                ["claude", "plugin", "marketplace", "add", str(repo)],
-                ["claude", "plugin", "install", f"{plugin_name}@{mkt}"],
-            ]
-            rollback = [
-                ["claude", "plugin", "uninstall", f"{plugin_name}@{mkt}"],
-                ["claude", "plugin", "marketplace", "remove", mkt],
-            ]
+            commands = (
+                [["claude", "plugin", "marketplace", "add", str(repo)]] if is_first_plugin else []
+            ) + [["claude", "plugin", "install", f"{plugin_name}@{mkt}"]]
+            rollback = [["claude", "plugin", "uninstall", f"{plugin_name}@{mkt}"]] + (
+                [["claude", "plugin", "marketplace", "remove", mkt]] if is_last_plugin else []
+            )
         elif action == "update":
-            commands = [
-                ["claude", "plugin", "marketplace", "update", mkt],
-                ["claude", "plugin", "update", f"{plugin_name}@{mkt}"],
-            ]
+            commands = (
+                [["claude", "plugin", "marketplace", "update", mkt]] if is_first_plugin else []
+            ) + [["claude", "plugin", "update", f"{plugin_name}@{mkt}"]]
             rollback = [["claude", "plugin", "uninstall", f"{plugin_name}@{mkt}"]]
         elif action == "uninstall":
-            commands = [
-                ["claude", "plugin", "uninstall", f"{plugin_name}@{mkt}"],
-                ["claude", "plugin", "marketplace", "remove", mkt],
-            ]
-            rollback = [
-                ["claude", "plugin", "marketplace", "add", str(repo)],
-                ["claude", "plugin", "install", f"{plugin_name}@{mkt}"],
-            ]
+            commands = [["claude", "plugin", "uninstall", f"{plugin_name}@{mkt}"]] + (
+                [["claude", "plugin", "marketplace", "remove", mkt]] if is_last_plugin else []
+            )
+            rollback = (
+                [["claude", "plugin", "marketplace", "add", str(repo)]] if is_first_plugin else []
+            ) + [["claude", "plugin", "install", f"{plugin_name}@{mkt}"]]
 
     elif method == "marketplace" and host_id == "codex":
         if action == "install":
-            commands = [
-                ["codex", "plugin", "marketplace", "add", str(repo)],
-                ["codex", "plugin", "add", f"{plugin_name}@{mkt}"],
-            ]
-            rollback = [
-                ["codex", "plugin", "remove", f"{plugin_name}@{mkt}"],
-                ["codex", "plugin", "marketplace", "remove", mkt],
-            ]
+            commands = (
+                [["codex", "plugin", "marketplace", "add", str(repo)]] if is_first_plugin else []
+            ) + [["codex", "plugin", "add", f"{plugin_name}@{mkt}"]]
+            rollback = [["codex", "plugin", "remove", f"{plugin_name}@{mkt}"]] + (
+                [["codex", "plugin", "marketplace", "remove", mkt]] if is_last_plugin else []
+            )
         elif action == "update":
             commands = [
                 ["codex", "plugin", "remove", f"{plugin_name}@{mkt}"],
@@ -159,14 +155,12 @@ def _plan_for_host(
             ]
             rollback = [["codex", "plugin", "remove", f"{plugin_name}@{mkt}"]]
         elif action == "uninstall":
-            commands = [
-                ["codex", "plugin", "remove", f"{plugin_name}@{mkt}"],
-                ["codex", "plugin", "marketplace", "remove", mkt],
-            ]
-            rollback = [
-                ["codex", "plugin", "marketplace", "add", str(repo)],
-                ["codex", "plugin", "add", f"{plugin_name}@{mkt}"],
-            ]
+            commands = [["codex", "plugin", "remove", f"{plugin_name}@{mkt}"]] + (
+                [["codex", "plugin", "marketplace", "remove", mkt]] if is_last_plugin else []
+            )
+            rollback = (
+                [["codex", "plugin", "marketplace", "add", str(repo)]] if is_first_plugin else []
+            ) + [["codex", "plugin", "add", f"{plugin_name}@{mkt}"]]
 
     elif method == "agy-folder":
         if action in ("install", "update"):
@@ -345,10 +339,20 @@ def run(
     plans: list[dict[str, Any]] = []
     applied_results: list[dict[str, Any]] = []
 
-    for src in sources:
+    for idx, src in enumerate(sources):
         plugin_name = src.name
+        is_first = idx == 0
+        is_last = idx == len(sources) - 1
         for host_cfg in targets:
-            plan = _plan_for_host(repo, host_cfg, plugin_name, action)
+            plan = _plan_for_host(
+                repo,
+                host_cfg,
+                plugin_name,
+                action,
+                is_first_plugin=is_first,
+                is_last_plugin=is_last,
+            )
+            plan["plugin"] = plugin_name
             plans.append(plan)
             if action in ("install", "update") and not plan["bundle_exists"]:
                 findings.append(
