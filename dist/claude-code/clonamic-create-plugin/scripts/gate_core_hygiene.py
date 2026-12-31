@@ -102,7 +102,14 @@ def _collect_valid_hook_modes(repo: Path) -> set[str]:
     return modes
 
 
-def _collect_forbidden(repo: Path) -> tuple[list[re.Pattern[str]], list[re.Pattern[str]], list[re.Pattern[str]]]:
+def _compile_union(terms: set[str] | tuple[str, ...], *, boundary: str, ignore_case: bool) -> re.Pattern[str]:
+    ordered = sorted(terms, key=lambda s: (-len(s), s))
+    body = "|".join(re.escape(t) for t in ordered)
+    flags = re.I if ignore_case else 0
+    return re.compile(rf"(?<!{boundary})(?:{body})(?!{boundary})", flags)
+
+
+def _collect_forbidden(repo: Path) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
     hosts = set(DEFAULT_FORBIDDEN_HOSTS)
     tools = set(DEFAULT_FORBIDDEN_TOOLS)
     hosts_dir = repo / "hosts"
@@ -122,70 +129,76 @@ def _collect_forbidden(repo: Path) -> tuple[list[re.Pattern[str]], list[re.Patte
                         if isinstance(item, str) and item.lower() not in AMBIGUOUS_LOWERCASE_TOOLS:
                             tools.add(item)
 
-    host_rx = [re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(term)}(?![A-Za-z0-9_-])", re.I) for term in sorted(hosts)]
-    model_rx = [re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(term)}(?![A-Za-z0-9_-])", re.I) for term in DEFAULT_FORBIDDEN_MODELS]
-    tool_rx = [re.compile(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])") for term in sorted(tools)]
+    host_rx = _compile_union(hosts, boundary="[A-Za-z0-9_-]", ignore_case=True)
+    model_rx = _compile_union(DEFAULT_FORBIDDEN_MODELS, boundary="[A-Za-z0-9_-]", ignore_case=True)
+    tool_rx = _compile_union(tools, boundary="[A-Za-z0-9_]", ignore_case=False)
     return host_rx, model_rx, tool_rx
 
 
 def _scan_leakage(
     md_file: Path,
     repo: Path,
-    host_rx: list[re.Pattern[str]],
-    model_rx: list[re.Pattern[str]],
-    tool_rx: list[re.Pattern[str]],
+    host_rx: re.Pattern[str],
+    model_rx: re.Pattern[str],
+    tool_rx: re.Pattern[str],
     findings: list[Finding],
 ) -> None:
     raw = md_file.read_text(encoding="utf-8")
     rel = rel_path(md_file, repo)
     for lineno, line in prose_lines_without_fences(raw):
-        for rx in host_rx:
-            m = rx.search(line)
-            if m:
-                findings.append(
-                    Finding(
-                        code="HOST_LEAK",
-                        severity="error",
-                        file=rel,
-                        line=lineno,
-                        message=f"Host-specific identifier '{m.group(0)}' found in host-agnostic core.",
-                        fix="Replace with neutral wording (e.g., 'configured hosts in hosts/*.json' or 'the host environment').",
-                    )
+        for m in host_rx.finditer(line):
+            findings.append(
+                Finding(
+                    code="HOST_LEAK",
+                    severity="error",
+                    file=rel,
+                    line=lineno,
+                    message=f"Host-specific identifier '{m.group(0)}' found in host-agnostic core.",
+                    fix="Replace with neutral wording (e.g., 'configured hosts in hosts/*.json' or 'the host environment').",
                 )
-        for rx in model_rx:
-            m = rx.search(line)
-            if m:
-                findings.append(
-                    Finding(
-                        code="MODEL_LEAK",
-                        severity="error",
-                        file=rel,
-                        line=lineno,
-                        message=f"Vendor model identifier '{m.group(0)}' found in host-agnostic core.",
-                        fix="Refer to model capability roles instead of hardcoded vendor model names.",
-                    )
+            )
+        for m in model_rx.finditer(line):
+            findings.append(
+                Finding(
+                    code="MODEL_LEAK",
+                    severity="error",
+                    file=rel,
+                    line=lineno,
+                    message=f"Vendor model identifier '{m.group(0)}' found in host-agnostic core.",
+                    fix="Refer to model capability roles instead of hardcoded vendor model names.",
                 )
-        for rx in tool_rx:
-            m = rx.search(line)
-            if m:
-                findings.append(
-                    Finding(
-                        code="TOOL_LEAK",
-                        severity="error",
-                        file=rel,
-                        line=lineno,
-                        message=f"Host-specific tool name '{m.group(0)}' found in host-agnostic core.",
-                        fix="Use neutral tool names (subagent, question card, todo list) and keep tool IDs in hosts/*.json.",
-                    )
+            )
+        for m in tool_rx.finditer(line):
+            findings.append(
+                Finding(
+                    code="TOOL_LEAK",
+                    severity="error",
+                    file=rel,
+                    line=lineno,
+                    message=f"Host-specific tool name '{m.group(0)}' found in host-agnostic core.",
+                    fix="Use neutral tool names (subagent, question card, todo list) and keep tool IDs in hosts/*.json.",
                 )
+            )
+
+
+def _iter_stmts(root: ast.AST):
+    """Yield every Python statement node without walking expression subtrees."""
+    stack: list[ast.AST] = [root]
+    while stack:
+        node = stack.pop()
+        yield node
+        for attr in ("body", "orelse", "finalbody", "handlers", "cases"):
+            children = getattr(node, attr, None)
+            if children:
+                stack.extend(children)
 
 
 def _check_plugin(
     plugin_dir: Path,
     repo: Path,
-    host_rx: list[re.Pattern[str]],
-    model_rx: list[re.Pattern[str]],
-    tool_rx: list[re.Pattern[str]],
+    host_rx: re.Pattern[str],
+    model_rx: re.Pattern[str],
+    tool_rx: re.Pattern[str],
     findings: list[Finding],
 ) -> dict[str, int]:
     metrics = {"markdown_files": 0, "router_bytes": 0, "router_lines": 0}
@@ -588,7 +601,7 @@ def _check_plugin(
                     )
                 )
                 continue
-            for node in ast.walk(tree):
+            for node in _iter_stmts(tree):
                 if isinstance(node, ast.Raise) and (
                     (
                         isinstance(node.exc, ast.Call)
@@ -726,20 +739,27 @@ def _check_fake_tests(repo: Path, findings: list[Finding]) -> None:
             tree = ast.parse(tf.read_text(encoding="utf-8"), filename=rel_t)
         except SyntaxError:
             continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
-                stmts = [s for s in node.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str))]
-                if not stmts or all(_is_trivial_test_stmt(s) for s in stmts):
-                    findings.append(
-                        Finding(
-                            code="FAKE_TEST",
-                            severity="error",
-                            file=rel_t,
-                            line=node.lineno,
-                            message=f"Test '{node.name}' does not exercise any real behavior (pass / assert True).",
-                            fix="Replace with real clean-pass, mutation-fail, and error-path assertions.",
-                        )
+        funcs: list[ast.FunctionDef] = []
+        for top in tree.body:
+            if isinstance(top, ast.FunctionDef) and top.name.startswith("test_"):
+                funcs.append(top)
+            elif isinstance(top, ast.ClassDef):
+                for member in top.body:
+                    if isinstance(member, ast.FunctionDef) and member.name.startswith("test_"):
+                        funcs.append(member)
+        for node in funcs:
+            stmts = [s for s in node.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str))]
+            if not stmts or all(_is_trivial_test_stmt(s) for s in stmts):
+                findings.append(
+                    Finding(
+                        code="FAKE_TEST",
+                        severity="error",
+                        file=rel_t,
+                        line=node.lineno,
+                        message=f"Test '{node.name}' does not exercise any real behavior (pass / assert True).",
+                        fix="Replace with real clean-pass, mutation-fail, and error-path assertions.",
                     )
+                )
 
 
 def run(repo: Path) -> tuple[list[Finding], dict[str, object], bool]:

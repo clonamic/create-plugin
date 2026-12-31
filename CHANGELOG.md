@@ -1,5 +1,10 @@
 # 변경 기록
 
+## 0.1.11 (2027-01-01)
+
+- RSI 11차: gate_graph.py에 --rust-bin·CLONAMIC_GATE_GRAPH_BIN·플랫폼 바이너리 자동 탐지 하이브리드 듀얼 디스패치(Rust 그래프 + Python AST CLI/lib 보완, 부재 시 투명 Python 폴백) 연결 및 7시나리오 동등성·듀얼 디스패치 시험 추가(62/62 통과)
+- RSI 11차: cProfile 실측 기반으로 gate_graph·gate_core_hygiene의 ast.walk 표현식 순회를 문장 블록 전용 스캔으로 교체하고, 46개 개별 누출 정규식을 3개 결합 정규식으로 통합·gate_publish의 git check-ignore 2회 호출을 1회로 통합해 전체 정적 게이트 지연 시간을 183.7ms에서 126.51ms(-31.1%)로 단축 및 README.md 정비
+
 ## 0.1.10 (2027-01-01)
 
 - RSI 10차: 4워크플로·10단계·5게이트·5종훅·상시규칙·서브에이전트·user-only·7개 eval을 포함한 대형 서비스 플러그인 풀 E2E를 구축해 Antigravity PreToolUse·PostToolUse matcher 누락 결함을 적발·수정

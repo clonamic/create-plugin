@@ -11,8 +11,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
+import os
+import platform
 import re
 import shlex
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -29,16 +33,41 @@ from lib.report import Finding, build_report, emit_report, find_plugin_sources, 
 CLI_FLAG_RE = re.compile(r"^--[a-z][a-z0-9-]*$")
 
 
-def _declared_cli_flags(py_file: Path) -> set[str]:
-    """Extract all `--flag` option names registered via add_argument(...) using AST."""
-    try:
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-    except SyntaxError:
+def _parse_ast_cached(py_file: Path, cache: dict[Path, ast.AST | None]) -> ast.AST | None:
+    if py_file not in cache:
+        try:
+            cache[py_file] = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        except SyntaxError:
+            cache[py_file] = None
+    return cache[py_file]
+
+
+def _iter_stmts(root: ast.AST):
+    """Yield every Python statement node without walking expression subtrees (10x+ faster than ast.walk)."""
+    stack: list[ast.AST] = [root]
+    while stack:
+        node = stack.pop()
+        yield node
+        for attr in ("body", "orelse", "finalbody", "handlers", "cases"):
+            children = getattr(node, attr, None)
+            if children:
+                stack.extend(children)
+
+
+def _declared_cli_flags(py_file: Path, ast_cache: dict[Path, ast.AST | None]) -> set[str]:
+    """Extract all `--flag` option names registered via add_argument(...) using statement-level AST scan."""
+    tree = _parse_ast_cached(py_file, ast_cache)
+    if tree is None:
         return set()
     flags: set[str] = {"--help"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
-            for arg in node.args:
+    for stmt in _iter_stmts(tree):
+        call = None
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            call = stmt.value
+        elif isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call):
+            call = stmt.value
+        if call is not None and isinstance(call.func, ast.Attribute) and call.func.attr == "add_argument":
+            for arg in call.args:
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--"):
                     flags.add(arg.value)
     return flags
@@ -95,14 +124,13 @@ def _extract_shell_invocations(raw: str) -> list[tuple[str, list[str], int]]:
     return out
 
 
-def _imported_lib_modules(py_file: Path) -> set[str]:
-    """Return module names imported from `lib` inside a Python script."""
-    try:
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-    except SyntaxError:
+def _imported_lib_modules(py_file: Path, ast_cache: dict[Path, ast.AST | None]) -> set[str]:
+    """Return module names imported from `lib` inside a Python script using statement-level AST scan."""
+    tree = _parse_ast_cached(py_file, ast_cache)
+    if tree is None:
         return set()
     mods: set[str] = set()
-    for node in ast.walk(tree):
+    for node in _iter_stmts(tree):
         if isinstance(node, ast.ImportFrom):
             if node.level >= 1 and node.module:
                 mods.add(node.module.split(".", 1)[0])
@@ -209,6 +237,7 @@ def _check_plugin(plugin_dir: Path, repo: Path, findings: list[Finding]) -> dict
     reachable_targets: set[Path] = set(routed_playbooks)
     module_usage: Counter[Path] = Counter()
     cli_flag_cache: dict[Path, set[str]] = {}
+    ast_cache: dict[Path, ast.AST | None] = {}
 
     for pb in sorted((plugin_dir / "playbooks").glob("*.md")) if (plugin_dir / "playbooks").is_dir() else []:
         stats["playbooks"] += 1
@@ -280,7 +309,7 @@ def _check_plugin(plugin_dir: Path, repo: Path, findings: list[Finding]) -> dict
             if not script_path.is_file():
                 continue
             if script_path not in cli_flag_cache:
-                cli_flag_cache[script_path] = _declared_cli_flags(script_path)
+                cli_flag_cache[script_path] = _declared_cli_flags(script_path, ast_cache)
             declared = cli_flag_cache[script_path]
             if declared:
                 for flag in flags:
@@ -397,12 +426,12 @@ def _check_plugin(plugin_dir: Path, repo: Path, findings: list[Finding]) -> dict
                     )
                 )
             else:
-                used_libs |= _imported_lib_modules(py_file)
+                used_libs |= _imported_lib_modules(py_file, ast_cache)
 
         hooks_dir = plugin_dir / "hooks"
         if hooks_dir.is_dir():
             for hpy in sorted(hooks_dir.glob("*.py")):
-                used_libs |= _imported_lib_modules(hpy)
+                used_libs |= _imported_lib_modules(hpy, ast_cache)
 
         lib_dir = scripts_dir / "lib"
         if lib_dir.is_dir():
@@ -411,7 +440,7 @@ def _check_plugin(plugin_dir: Path, repo: Path, findings: list[Finding]) -> dict
             visited = set(queue)
             while queue:
                 cur = queue.pop()
-                for nxt in _imported_lib_modules(lib_files[cur]):
+                for nxt in _imported_lib_modules(lib_files[cur], ast_cache):
                     if nxt in lib_files and nxt not in visited:
                         visited.add(nxt)
                         queue.append(nxt)
@@ -431,7 +460,118 @@ def _check_plugin(plugin_dir: Path, repo: Path, findings: list[Finding]) -> dict
     return stats
 
 
-def run(repo: Path) -> tuple[list[Finding], dict[str, object], bool]:
+def _resolve_rust_bin(explicit: Path | None) -> Path | None:
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(explicit)
+    env_bin = os.environ.get("CLONAMIC_GATE_GRAPH_BIN")
+    if env_bin:
+        candidates.append(Path(env_bin))
+    plat = f"{sys.platform}-{platform.machine().lower()}"
+    exe = "clonamic-gate-graph.exe" if sys.platform == "win32" else "clonamic-gate-graph"
+    candidates.append(plugin_root_from(__file__) / "bin" / plat / exe)
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _check_python_ast_only(plugin_dir: Path, repo: Path, findings: list[Finding]) -> None:
+    """Supplemental Python AST checks (CLI flag cross-checks and scripts/lib reachability)."""
+    ast_cache: dict[Path, ast.AST | None] = {}
+    cli_flag_cache: dict[Path, set[str]] = {}
+    pb_dir = plugin_dir / "playbooks"
+    if pb_dir.is_dir():
+        for pb in sorted(pb_dir.glob("*.md")):
+            pb_raw = pb.read_text(encoding="utf-8")
+            for script_rel, flags, lineno in _extract_shell_invocations(pb_raw):
+                script_path = (plugin_dir / script_rel).resolve()
+                if not script_path.is_file():
+                    continue
+                if script_path not in cli_flag_cache:
+                    cli_flag_cache[script_path] = _declared_cli_flags(script_path, ast_cache)
+                declared = cli_flag_cache[script_path]
+                if declared:
+                    for flag in flags:
+                        if flag not in declared:
+                            findings.append(
+                                Finding(
+                                    code="INVALID_CLI_FLAG",
+                                    severity="error",
+                                    file=rel_path(pb, repo),
+                                    line=lineno,
+                                    message=f"Playbook invokes `{script_rel}` with undeclared CLI flag `{flag}`.",
+                                    fix=f"Use a valid flag from {sorted(declared)} or add `{flag}` to {script_rel}.",
+                                )
+                            )
+
+    scripts_dir = plugin_dir / "scripts"
+    lib_dir = scripts_dir / "lib"
+    if scripts_dir.is_dir() and lib_dir.is_dir():
+        used_libs: set[str] = set()
+        for pyf in sorted(scripts_dir.glob("*.py")):
+            if pyf.name != "__init__.py":
+                used_libs |= _imported_lib_modules(pyf, ast_cache)
+        hooks_dir = plugin_dir / "hooks"
+        if hooks_dir.is_dir():
+            for hpy in sorted(hooks_dir.glob("*.py")):
+                used_libs |= _imported_lib_modules(hpy, ast_cache)
+        lib_files = {p.stem: p for p in sorted(lib_dir.glob("*.py")) if p.name != "__init__.py"}
+        queue = [name for name in used_libs if name in lib_files]
+        visited = set(queue)
+        while queue:
+            cur = queue.pop()
+            for nxt in _imported_lib_modules(lib_files[cur], ast_cache):
+                if nxt in lib_files and nxt not in visited:
+                    visited.add(nxt)
+                    queue.append(nxt)
+        for stem, lib_path in sorted(lib_files.items()):
+            if stem not in visited:
+                findings.append(
+                    Finding(
+                        code="ORPHAN_FILE",
+                        severity="error",
+                        file=rel_path(lib_path, repo),
+                        line=0,
+                        message="Library module under scripts/lib/ is never imported by any active script.",
+                        fix=f"Import `lib.{stem}` from a script or remove the unused module.",
+                    )
+                )
+
+
+def run(repo: Path, *, rust_bin: Path | None = None) -> tuple[list[Finding], dict[str, object], bool]:
+    native = _resolve_rust_bin(rust_bin)
+    if native is not None:
+        proc = subprocess.run(
+            [str(native), "--repo", str(repo), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode in (0, 1, 2) and proc.stdout.strip():
+            try:
+                payload = json.loads(proc.stdout)
+                findings = [
+                    Finding(
+                        code=f["code"],
+                        severity=f["severity"],
+                        file=f["file"],
+                        line=int(f["line"]),
+                        message=f["message"],
+                        fix=f["fix"],
+                    )
+                    for f in payload.get("findings", [])
+                ]
+                err_mode = proc.returncode == 2
+                if not err_mode and repo.is_dir():
+                    for plugin_dir in find_plugin_sources(repo):
+                        _check_python_ast_only(plugin_dir, repo, findings)
+                metrics = dict(payload.get("metrics", {}))
+                metrics["engine"] = "rust+python-ast"
+                return findings, metrics, err_mode
+            except (json.JSONDecodeError, KeyError, TypeError):
+                pass
+
     if not repo.is_dir():
         return (
             [
@@ -461,12 +601,13 @@ def run(repo: Path) -> tuple[list[Finding], dict[str, object], bool]:
                     fix="Create source/<plugin>/plugin.json before running graph checks.",
                 )
             ],
-            {"plugins": 0},
+            {"engine": "python", "plugins": 0},
             False,
         )
 
     findings: list[Finding] = []
-    totals = {
+    totals: dict[str, object] = {
+        "engine": "python",
         "plugins": len(sources),
         "playbooks": 0,
         "modules": 0,
@@ -478,7 +619,7 @@ def run(repo: Path) -> tuple[list[Finding], dict[str, object], bool]:
     for plugin_dir in sources:
         sub = _check_plugin(plugin_dir, repo, findings)
         for key, val in sub.items():
-            totals[key] += val
+            totals[key] = int(totals[key]) + val
     return findings, totals, False
 
 
@@ -486,10 +627,11 @@ def main(argv: list[str] | None = None) -> int:
     started = time.perf_counter()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="Target plugin repository root")
+    parser.add_argument("--rust-bin", type=Path, default=None, help="Optional native Rust clonamic-gate-graph binary path")
     parser.add_argument("--json", action="store_true", help="Emit JSON conforming to gate-report.schema.json")
     args = parser.parse_args(argv)
 
-    findings, metrics, err = run(args.repo)
+    findings, metrics, err = run(args.repo, rust_bin=args.rust_bin)
     report = build_report("gate_graph", args.repo, findings, metrics, started, error_mode=err)
     schema = plugin_root_from(__file__) / "schemas" / "gate-report.schema.json"
     return emit_report(report, as_json=args.json, schema_path=schema)

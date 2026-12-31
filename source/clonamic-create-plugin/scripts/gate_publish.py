@@ -160,9 +160,10 @@ def run(repo: Path, *, public: bool = True) -> tuple[list[Finding], dict[str, An
         return findings, {"tracked_files": len(tracked)}, False
 
     probes = (SECRET_PROBES + PRIVATE_PROBES) if public else SECRET_PROBES
-    ignored = _ignored_set(top, probes)
+    # Single git check-ignore invocation for both ignore-required and deploy-required probes
+    all_ignored = _ignored_set(top, probes + DEPLOY_MUST_TRACK_PROBES)
     for probe in probes:
-        if probe not in ignored:
+        if probe not in all_ignored:
             findings.append(
                 Finding(
                     code="GITIGNORE_GAP",
@@ -174,9 +175,8 @@ def run(repo: Path, *, public: bool = True) -> tuple[list[Finding], dict[str, An
                 )
             )
 
-    accidentally_ignored = _ignored_set(top, DEPLOY_MUST_TRACK_PROBES)
     for probe in DEPLOY_MUST_TRACK_PROBES:
-        if probe in accidentally_ignored:
+        if probe in all_ignored:
             findings.append(
                 Finding(
                     code="DEPLOY_PATH_IGNORED",
