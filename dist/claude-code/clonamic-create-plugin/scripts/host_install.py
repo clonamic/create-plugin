@@ -197,15 +197,23 @@ def _plan_for_host(
             rollback = [["copy-dir", str(bundle), str(dest)]]
 
     elif method == "grok-folder":
-        if action in ("install", "update"):
+        if action == "install":
             commands = [
                 ["grok", "plugin", "install", str(bundle), "--trust"],
                 ["grok", "plugin", "enable", plugin_name],
             ]
-            rollback = [["grok", "plugin", "uninstall", plugin_name]]
+            rollback = [["grok", "plugin", "uninstall", "--confirm", plugin_name]]
             notes.append("Grok Build uninstall may leave an entry in ~/.grok/config.toml [plugins].enabled.")
+        elif action == "update":
+            commands = [
+                ["grok", "plugin", "uninstall", "--confirm", plugin_name],
+                ["grok", "plugin", "install", str(bundle), "--trust"],
+                ["grok", "plugin", "enable", plugin_name],
+            ]
+            rollback = [["grok", "plugin", "uninstall", "--confirm", plugin_name]]
+            notes.append("Grok Build local updates require uninstall before reinstall to refresh the installed bundle.")
         elif action == "uninstall":
-            commands = [["grok", "plugin", "uninstall", plugin_name]]
+            commands = [["grok", "plugin", "uninstall", "--confirm", plugin_name]]
             rollback = [
                 ["grok", "plugin", "install", str(bundle), "--trust"],
                 ["grok", "plugin", "enable", plugin_name],
@@ -268,7 +276,13 @@ def _execute_plan(plan: dict[str, Any], findings: list[Finding]) -> dict[str, An
             and cmd[1:4] == ["plugin", "marketplace", "add"]
             and "already" in combined.lower()
         )
-        if proc.returncode != 0 and not is_already_added:
+        is_uninstall_missing = (
+            len(cmd) >= 3
+            and cmd[0] == "grok"
+            and cmd[1:3] == ["plugin", "uninstall"]
+            and ("not found" in combined.lower() or "not installed" in combined.lower())
+        )
+        if proc.returncode != 0 and not is_already_added and not is_uninstall_missing:
             findings.append(
                 Finding(
                     code="HOST_INSTALL_FAILED",
