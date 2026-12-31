@@ -29,6 +29,16 @@ sys.dont_write_bytecode = True
 from lib.report import Finding, build_report, emit_report, find_plugin_sources, plugin_root_from
 
 
+def _semver_key(ver: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for seg in ver.split("."):
+        try:
+            parts.append(int(seg))
+        except ValueError:
+            parts.append(-1)
+    return tuple(parts)
+
+
 def _opencode_plugins_dir(host_cfg: dict[str, Any]) -> Path:
     env_dir = os.environ.get("OPENCODE_CONFIG_DIR")
     if env_dir:
@@ -65,7 +75,7 @@ def _detect_installed_version(host_cfg: dict[str, Any], plugin_name: str) -> str
         mkt = host_cfg["install"].get("marketplace_name", plugin_name)
         cache_dir = cfg_dir / "plugins" / "cache" / mkt / plugin_name
         if cache_dir.is_dir():
-            versions = sorted(p.name for p in cache_dir.iterdir() if p.is_dir())
+            versions = sorted((p.name for p in cache_dir.iterdir() if p.is_dir()), key=_semver_key)
             return versions[-1] if versions else None
         return None
 
@@ -74,7 +84,7 @@ def _detect_installed_version(host_cfg: dict[str, Any], plugin_name: str) -> str
         mkt = host_cfg["install"].get("marketplace_name", plugin_name)
         cache_dir = codex_home / "plugins" / "cache" / mkt / plugin_name
         if cache_dir.is_dir():
-            versions = sorted(p.name for p in cache_dir.iterdir() if p.is_dir())
+            versions = sorted((p.name for p in cache_dir.iterdir() if p.is_dir()), key=_semver_key)
             return versions[-1] if versions else None
         return None
 
@@ -270,6 +280,7 @@ def run(
     selected_hosts: list[str],
     apply: bool,
 ) -> tuple[list[Finding], dict[str, Any], bool]:
+    repo = repo.resolve()
     if not repo.is_dir():
         return (
             [
