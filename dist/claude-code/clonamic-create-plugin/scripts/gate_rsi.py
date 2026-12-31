@@ -346,7 +346,7 @@ def run_corpus(repos: list[Path]) -> tuple[list[Finding], dict[str, Any], bool]:
             code_counts[f.code] = code_counts.get(f.code, 0) + 1
         summaries.append(
             {
-                "repo": target.name,
+                "repo": target.resolve().name,
                 "layout": a_metrics.get("layout", "unknown"),
                 "health_score": a_metrics.get("health_score", 0),
                 "findings_count": len(a_findings),

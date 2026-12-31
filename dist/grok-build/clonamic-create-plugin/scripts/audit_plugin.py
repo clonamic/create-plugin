@@ -50,16 +50,21 @@ def _detect_layout(repo: Path) -> str:
     return "minimal-docs"
 
 
+SKIP_AUDIT_DIRS = frozenset({".git", "node_modules", ".venv", "dist", "local_docs", "Docs", "docs", "internal", "tests", "test", "target"})
+NON_CORE_DOCS = frozenset({"README.md", "CHANGELOG.md", "LICENSE.md", "NOTICE.md", "THIRD_PARTY_NOTICES.md"})
+
+
 def _audit_legacy_or_minimal(repo: Path, layout: str, findings: list[Finding]) -> dict[str, Any]:
     md_files = sorted(
         p
         for p in repo.rglob("*.md")
-        if not any(part in {".git", "node_modules", ".venv", "dist", "local_docs", "Docs", "tests"} for part in p.parts)
+        if not any(part in SKIP_AUDIT_DIRS for part in p.relative_to(repo).parts)
+        and p.name not in NON_CORE_DOCS
     )
     py_files = sorted(
         p
         for p in repo.rglob("*.py")
-        if not any(part in {".git", "node_modules", ".venv", "dist", "tests"} for part in p.parts)
+        if not any(part in SKIP_AUDIT_DIRS for part in p.relative_to(repo).parts)
     )
     skill_files = [p for p in md_files if p.name == "SKILL.md"]
 
