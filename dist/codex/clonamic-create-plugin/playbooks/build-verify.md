@@ -47,6 +47,7 @@ python3 <plugin-root>/scripts/build_wrappers.py --repo <repo> --check --json
 ```bash
 python3 <plugin-root>/scripts/gate_dist_validate.py --repo <repo> --json
 python3 <plugin-root>/scripts/gate_publish.py --repo <repo> --json
+python3 <plugin-root>/scripts/gate_all.py --repo <repo> --json
 ```
 
 - Pass condition: Every built host package matches `VERSION`, marketplace entries resolve to existing directories, every installed host CLI validator exits `0`, and zero secret or unignored local/private files exist.

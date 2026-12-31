@@ -1,5 +1,10 @@
 # 변경 기록
 
+## 0.1.17 (2027-01-01)
+
+- RSI 17차: 단일 Python 프로세스에서 6종 전체 게이트(그래프·위생·래퍼 드리프트·호스트 CLI·공개 범위·릴리스)를 통합 실행하고 단계별 지연·상태를 보고하는 원샷 마스터 CLI gate_all.py 구현 및 build-verify.md·README.md 연결
+- RSI 17차: 레드팀 변이 스위트를 70개에서 80개(M01~M80, release_helper 이모지/공백노트/중복헤딩·schema_check NaN/Inf·audit_plugin 컨텍스트 폭발 캡·gate_all 실패 전파)로 확장해 80/80 사멸률 100% 달성(72/72 통과)
+
 ## 0.1.16 (2027-01-01)
 
 - RSI 16차: 순수 Rust clonamic-gate-graph를 UTF-8 안전 정식 Python 토크나이저(주석·문자열 격리, 멀티라인 import 지원)와 canonicalize 캐시로 전면 하드닝해 150개 파일 대형 스트레스 저장소에서 9.8ms(7.3배 가속) 실측

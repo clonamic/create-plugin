@@ -45,12 +45,8 @@ grok plugin enable clonamic-create-plugin
 
 ```bash
 S=source/clonamic-create-plugin/scripts
-python3 "$S/gate_graph.py" --repo .
-python3 "$S/gate_core_hygiene.py" --repo .
-python3 "$S/build_wrappers.py" --repo . --check
-python3 "$S/gate_dist_validate.py" --repo .
-python3 "$S/gate_publish.py" --repo .
-python3 "$S/release_helper.py" --check --repo .
+# 원샷 단일-프로세스 6종 마스터 게이트 (그래프·위생·래퍼 드리프트·호스트 CLI·공개 범위·릴리스 정합성)
+python3 "$S/gate_all.py" --repo . --json
 
 # 선택적 순수 Rust 네이티브 가속기 빌드 및 무임포트 execv 실행
 cargo build --release --manifest-path source/clonamic-create-plugin/assets/rust/gate-graph/Cargo.toml
