@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -28,6 +28,14 @@ struct Finding {
 struct RefHit {
     target: String,
     line: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PyTok {
+    Ident(String),
+    Str(String),
+    Punct(char),
+    Newline,
 }
 
 fn escape_json(s: &str) -> String {
@@ -172,22 +180,21 @@ fn extract_references(raw: &str) -> Vec<RefHit> {
             continue;
         }
 
-        let bytes = line.as_bytes();
+        // Backtick references using UTF-8 safe byte-offset scanning on ASCII backticks
         let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'`' {
-                if let Some(rel_end) = line[i + 1..].find('`') {
-                    let inner = &line[i + 1..i + 1 + rel_end];
-                    if PREFIXES.iter().any(|p| inner.starts_with(p))
-                        && inner.bytes().all(is_ref_char)
-                    {
-                        push_unique(&mut hits, &mut seen, inner, lineno);
-                    }
-                    i = i + 2 + rel_end;
-                    continue;
+        while let Some(rel_open) = line[i..].find('`') {
+            let open = i + rel_open;
+            if let Some(rel_close) = line[open + 1..].find('`') {
+                let inner = &line[open + 1..open + 1 + rel_close];
+                if PREFIXES.iter().any(|p| inner.starts_with(p))
+                    && inner.bytes().all(is_ref_char)
+                {
+                    push_unique(&mut hits, &mut seen, inner, lineno);
                 }
+                i = open + 2 + rel_close;
+            } else {
+                break;
             }
-            i += 1;
         }
 
         let mut pos = 0;
@@ -209,26 +216,28 @@ fn extract_references(raw: &str) -> Vec<RefHit> {
     hits
 }
 
+/// UTF-8 safe angle-bracket placeholder masking (`<repo>` -> `PLACEHOLDER`).
 fn mask_angle_placeholders(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if let Some(rel_end) = s[i + 1..].find('>') {
-                if !s[i + 1..i + 1 + rel_end].contains('\n') {
-                    out.push_str("PLACEHOLDER");
-                    i = i + 2 + rel_end;
-                    continue;
-                }
+    let mut rest = s;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('>') {
+            if !after[..close].contains('\n') {
+                out.push_str("PLACEHOLDER");
+                rest = &after[close + 1..];
+                continue;
             }
         }
-        out.push(bytes[i] as char);
-        i += 1;
+        out.push('<');
+        rest = after;
     }
+    out.push_str(rest);
     out
 }
 
+/// UTF-8 safe shell operator splitting outside single/double quotes.
 fn split_shell_segments(line: &str) -> Vec<&str> {
     let mut segs = Vec::new();
     let bytes = line.as_bytes();
@@ -249,7 +258,9 @@ fn split_shell_segments(line: &str) -> Vec<&str> {
             continue;
         }
         if !in_single && !in_double {
-            if i + 1 < bytes.len() && ((b == b'&' && bytes[i + 1] == b'&') || (b == b'|' && bytes[i + 1] == b'|')) {
+            if i + 1 < bytes.len()
+                && ((b == b'&' && bytes[i + 1] == b'&') || (b == b'|' && bytes[i + 1] == b'|'))
+            {
                 segs.push(&line[start..i]);
                 i += 2;
                 start = i;
@@ -261,7 +272,12 @@ fn split_shell_segments(line: &str) -> Vec<&str> {
                 start = i;
                 continue;
             }
-            if i >= 1 && i + 1 < bytes.len() && b == b'|' && bytes[i - 1].is_ascii_whitespace() && bytes[i + 1].is_ascii_whitespace() {
+            if i >= 1
+                && i + 1 < bytes.len()
+                && b == b'|'
+                && bytes[i - 1].is_ascii_whitespace()
+                && bytes[i + 1].is_ascii_whitespace()
+            {
                 segs.push(&line[start..i - 1]);
                 i += 2;
                 start = i;
@@ -392,188 +408,310 @@ fn extract_shell_invocations(raw: &str) -> Vec<(String, Vec<String>, usize)> {
     out
 }
 
-/// Extract all `--flag` option names registered via `.add_argument(...)` in a Python file.
-fn declared_cli_flags(py_file: &Path) -> BTreeSet<String> {
-    let raw = match fs::read_to_string(py_file) {
-        Ok(s) => s,
-        Err(_) => return BTreeSet::new(),
-    };
-    let mut flags = BTreeSet::new();
-    flags.insert("--help".to_string());
+/// UTF-8 safe lightweight Python tokenizer skipping comments, single/double/triple strings cleanly.
+fn tokenize_python(raw: &str) -> Vec<PyTok> {
+    let mut toks = Vec::new();
+    let chars: Vec<(usize, char)> = raw.char_indices().collect();
+    let n = chars.len();
+    let mut i = 0;
 
-    let bytes = raw.as_bytes();
-    let needle = b".add_argument(";
-    let mut pos = 0;
-    while pos + needle.len() <= bytes.len() {
-        if let Some(rel) = raw[pos..].find(".add_argument(") {
-            let call_start = pos + rel + needle.len();
-            let mut i = call_start;
-            let mut depth = 1usize;
-            let mut in_str: Option<u8> = None;
-            let mut in_comment = false;
-
-            while i < bytes.len() && depth > 0 {
-                let b = bytes[i];
-                if in_comment {
-                    if b == b'\n' {
-                        in_comment = false;
-                    }
+    while i < n {
+        let (byte_idx, ch) = chars[i];
+        match ch {
+            '#' => {
+                while i < n && chars[i].1 != '\n' {
                     i += 1;
-                    continue;
-                }
-                if let Some(q) = in_str {
-                    if b == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if b == q {
-                        in_str = None;
-                    }
-                    i += 1;
-                    continue;
-                }
-                match b {
-                    b'#' => {
-                        in_comment = true;
-                        i += 1;
-                    }
-                    b'(' | b'[' | b'{' => {
-                        depth += 1;
-                        i += 1;
-                    }
-                    b')' | b']' | b'}' => {
-                        depth -= 1;
-                        i += 1;
-                    }
-                    b'"' | b'\'' => {
-                        // Only capture top-level positional arguments (depth == 1)
-                        let quote = b;
-                        let lit_start = i + 1;
-                        i += 1;
-                        let mut lit = String::new();
-                        let mut closed = false;
-                        while i < bytes.len() {
-                            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                                lit.push(bytes[i + 1] as char);
-                                i += 2;
-                                continue;
-                            }
-                            if bytes[i] == quote {
-                                closed = true;
-                                i += 1;
-                                break;
-                            }
-                            lit.push(bytes[i] as char);
-                            i += 1;
-                        }
-                        if closed && depth == 1 && lit.starts_with("--") {
-                            // Verify it's not a keyword value (preceded by '=' outside whitespace)
-                            let before = raw[call_start..lit_start - 1].trim_end();
-                            if !before.ends_with('=') {
-                                flags.insert(lit);
-                            }
-                        }
-                    }
-                    _ => i += 1,
                 }
             }
-            pos = i.max(call_start);
-        } else {
-            break;
+            '\n' => {
+                toks.push(PyTok::Newline);
+                i += 1;
+            }
+            ' ' | '\t' | '\r' => {
+                i += 1;
+            }
+            '\\' => {
+                // Line continuation backslash skips newline
+                if i + 1 < n && chars[i + 1].1 == '\n' {
+                    i += 2;
+                } else if i + 2 < n && chars[i + 1].1 == '\r' && chars[i + 2].1 == '\n' {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            '"' | '\'' => {
+                let quote = ch;
+                let is_triple = i + 2 < n && chars[i + 1].1 == quote && chars[i + 2].1 == quote;
+                let mut lit = String::new();
+                if is_triple {
+                    i += 3;
+                    while i < n {
+                        if chars[i].1 == '\\' && i + 1 < n {
+                            lit.push(chars[i + 1].1);
+                            i += 2;
+                            continue;
+                        }
+                        if i + 2 < n
+                            && chars[i].1 == quote
+                            && chars[i + 1].1 == quote
+                            && chars[i + 2].1 == quote
+                        {
+                            i += 3;
+                            break;
+                        }
+                        lit.push(chars[i].1);
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                    while i < n {
+                        if chars[i].1 == '\\' && i + 1 < n {
+                            lit.push(chars[i + 1].1);
+                            i += 2;
+                            continue;
+                        }
+                        if chars[i].1 == quote {
+                            i += 1;
+                            break;
+                        }
+                        if chars[i].1 == '\n' {
+                            break;
+                        }
+                        lit.push(chars[i].1);
+                        i += 1;
+                    }
+                }
+                toks.push(PyTok::Str(lit));
+            }
+            c if c.is_alphabetic() || c == '_' => {
+                let start = byte_idx;
+                let mut end = byte_idx + c.len_utf8();
+                i += 1;
+                while i < n && (chars[i].1.is_alphanumeric() || chars[i].1 == '_') {
+                    end = chars[i].0 + chars[i].1.len_utf8();
+                    i += 1;
+                }
+                let ident = &raw[start..end];
+                // Check string prefixes like r"...", f"...", b"...", rb"..."
+                if i < n
+                    && (chars[i].1 == '"' || chars[i].1 == '\'')
+                    && ident.len() <= 2
+                    && ident
+                        .bytes()
+                        .all(|b| matches!(b, b'r' | b'R' | b'f' | b'F' | b'b' | b'B' | b'u' | b'U'))
+                {
+                    continue;
+                }
+                toks.push(PyTok::Ident(ident.to_string()));
+            }
+            '.' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | '=' | ':' | ';' => {
+                toks.push(PyTok::Punct(ch));
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
         }
+    }
+    toks
+}
+
+/// Extract `--flag` arguments from real `.add_argument(...)` calls only (ignoring comments & strings).
+fn declared_cli_flags_from_tokens(toks: &[PyTok]) -> BTreeSet<String> {
+    let mut flags = BTreeSet::new();
+    flags.insert("--help".to_string());
+    let n = toks.len();
+    let mut i = 0;
+
+    while i + 2 < n {
+        if toks[i] == PyTok::Punct('.')
+            && matches!(&toks[i + 1], PyTok::Ident(id) if id == "add_argument")
+            && toks[i + 2] == PyTok::Punct('(')
+        {
+            i += 3;
+            let mut depth = 1usize;
+            let mut is_kw_val = false;
+            while i < n && depth > 0 {
+                match &toks[i] {
+                    PyTok::Punct('(') | PyTok::Punct('[') | PyTok::Punct('{') => {
+                        depth += 1;
+                    }
+                    PyTok::Punct(')') | PyTok::Punct(']') | PyTok::Punct('}') => {
+                        depth -= 1;
+                    }
+                    PyTok::Punct(',') if depth == 1 => {
+                        is_kw_val = false;
+                    }
+                    PyTok::Punct('=') if depth == 1 => {
+                        is_kw_val = true;
+                    }
+                    PyTok::Str(s) if depth == 1 && !is_kw_val && s.starts_with("--") => {
+                        flags.insert(s.clone());
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
     }
     flags
 }
 
-/// Extract module names imported from `lib` or relative imports inside a Python script.
-fn imported_lib_modules(py_file: &Path) -> BTreeSet<String> {
-    let raw = match fs::read_to_string(py_file) {
-        Ok(s) => s,
-        Err(_) => return BTreeSet::new(),
-    };
+/// Extract `lib` and relative imports from Python token stream (supports multiline parenthesized imports).
+fn imported_lib_modules_from_tokens(toks: &[PyTok]) -> BTreeSet<String> {
     let mut mods = BTreeSet::new();
-    let mut in_triple: Option<&str> = None;
+    let n = toks.len();
+    let mut i = 0;
 
-    for line_raw in raw.lines() {
-        let line = line_raw.strip_suffix('\r').unwrap_or(line_raw);
-        let trimmed = line.trim();
+    while i < n {
+        let at_stmt_start = i == 0 || matches!(toks[i - 1], PyTok::Newline | PyTok::Punct(';') | PyTok::Punct(':'));
+        if !at_stmt_start {
+            i += 1;
+            continue;
+        }
 
-        // Track triple-quoted multiline string literals to avoid matching template strings
-        if let Some(delim) = in_triple {
-            if trimmed.contains(delim) {
-                let count = line.matches(delim).count();
-                if count % 2 == 1 {
-                    in_triple = None;
+        match &toks[i] {
+            PyTok::Ident(kw) if kw == "from" => {
+                i += 1;
+                let mut dot_count = 0usize;
+                while i < n && toks[i] == PyTok::Punct('.') {
+                    dot_count += 1;
+                    i += 1;
                 }
-            }
-            continue;
-        }
-        let mut entered_triple = false;
-        for delim in &["\"\"\"", "'''"] {
-            let cnt = line.matches(delim).count();
-            if cnt % 2 == 1 {
-                in_triple = Some(delim);
-                entered_triple = true;
-                break;
-            }
-        }
-        if entered_triple {
-            continue;
-        }
-
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let code = trimmed.split('#').next().unwrap_or(trimmed).trim();
-
-        if let Some(rest) = code.strip_prefix("from ") {
-            if let Some((mod_part, imp_part)) = rest.split_once(" import ") {
-                let m = mod_part.trim();
-                if m.starts_with('.') {
-                    let stripped = m.trim_start_matches('.');
-                    if !stripped.is_empty() {
-                        if let Some(first) = stripped.split('.').next() {
-                            if !first.is_empty() {
-                                mods.insert(first.to_string());
+                let mut mod_parts: Vec<String> = Vec::new();
+                while i < n {
+                    if let PyTok::Ident(id) = &toks[i] {
+                        if id == "import" {
+                            break;
+                        }
+                        mod_parts.push(id.clone());
+                        i += 1;
+                        if i < n && toks[i] == PyTok::Punct('.') {
+                            i += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if i < n && matches!(&toks[i], PyTok::Ident(id) if id == "import") {
+                    i += 1;
+                    if dot_count >= 1 {
+                        if let Some(first) = mod_parts.first() {
+                            mods.insert(first.clone());
+                        }
+                    } else if mod_parts.len() == 1 && mod_parts[0] == "lib" {
+                        let mut paren_depth = 0usize;
+                        let mut expect_name = true;
+                        while i < n {
+                            match &toks[i] {
+                                PyTok::Punct('(') => {
+                                    paren_depth += 1;
+                                }
+                                PyTok::Punct(')') => {
+                                    if paren_depth > 0 {
+                                        paren_depth -= 1;
+                                        if paren_depth == 0 {
+                                            i += 1;
+                                            break;
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                PyTok::Newline if paren_depth == 0 => break,
+                                PyTok::Punct(';') if paren_depth == 0 => break,
+                                PyTok::Punct(',') => {
+                                    expect_name = true;
+                                }
+                                PyTok::Ident(id) if id == "as" => {
+                                    expect_name = false;
+                                }
+                                PyTok::Ident(id) if expect_name => {
+                                    mods.insert(id.clone());
+                                    expect_name = false;
+                                }
+                                _ => {}
                             }
+                            i += 1;
                         }
-                    }
-                } else if m == "lib" {
-                    for item in imp_part.trim().trim_matches(|c| c == '(' || c == ')').split(',') {
-                        let tok = item.trim().split_whitespace().next().unwrap_or("");
-                        if !tok.is_empty() {
-                            mods.insert(tok.to_string());
-                        }
-                    }
-                } else if let Some(sub) = m.strip_prefix("lib.") {
-                    if let Some(first) = sub.split('.').next() {
-                        if !first.is_empty() {
-                            mods.insert(first.to_string());
-                        }
+                    } else if mod_parts.len() >= 2 && mod_parts[0] == "lib" {
+                        mods.insert(mod_parts[1].clone());
                     }
                 }
             }
-        } else if let Some(rest) = code.strip_prefix("import ") {
-            for item in rest.split(',') {
-                let tok = item.trim().split_whitespace().next().unwrap_or("");
-                if let Some(sub) = tok.strip_prefix("lib.") {
-                    if let Some(first) = sub.split('.').next() {
-                        if !first.is_empty() {
-                            mods.insert(first.to_string());
+            PyTok::Ident(kw) if kw == "import" => {
+                i += 1;
+                while i < n && !matches!(toks[i], PyTok::Newline | PyTok::Punct(';')) {
+                    let mut parts: Vec<String> = Vec::new();
+                    while i < n {
+                        if let PyTok::Ident(id) = &toks[i] {
+                            if id == "as" {
+                                i += 2; // skip `as alias`
+                                break;
+                            }
+                            parts.push(id.clone());
+                            i += 1;
+                            if i < n && toks[i] == PyTok::Punct('.') {
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
                         }
                     }
+                    if parts.len() >= 2 && parts[0] == "lib" {
+                        mods.insert(parts[1].clone());
+                    }
+                    if i < n && toks[i] == PyTok::Punct(',') {
+                        i += 1;
+                    } else if i < n && !matches!(toks[i], PyTok::Newline | PyTok::Punct(';')) {
+                        i += 1;
+                    }
                 }
+            }
+            _ => {
+                i += 1;
             }
         }
     }
     mods
 }
 
-fn rel_posix(path: &Path, base: &Path) -> String {
-    let p_abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let b_abs = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
-    let rel = p_abs.strip_prefix(&b_abs).unwrap_or(path);
+fn canonical_cached(p: &Path, cache: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
+    if let Some(hit) = cache.get(p) {
+        return hit.clone();
+    }
+    let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    cache.insert(p.to_path_buf(), resolved.clone());
+    resolved
+}
+
+fn rel_posix_cached(path: &Path, base_can: &Path, cache: &mut HashMap<PathBuf, PathBuf>) -> String {
+    let p_abs = canonical_cached(path, cache);
+    let rel = p_abs.strip_prefix(base_can).unwrap_or(path);
     rel.to_string_lossy().replace('\\', "/")
+}
+
+fn is_within_plugin_cached(
+    plugin_can: &Path,
+    target_rel: &str,
+    tp: &Path,
+    cache: &mut HashMap<PathBuf, PathBuf>,
+) -> bool {
+    if Path::new(target_rel)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    if tp.exists() {
+        return canonical_cached(tp, cache).starts_with(plugin_can);
+    }
+    true
 }
 
 fn list_files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
@@ -603,23 +741,6 @@ fn find_plugin_sources(repo: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out
-}
-
-fn canonical_or(p: &Path) -> PathBuf {
-    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-}
-
-fn is_within_plugin(plugin_can: &Path, target_rel: &str, tp: &Path) -> bool {
-    if Path::new(target_rel)
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return false;
-    }
-    if tp.exists() {
-        return canonical_or(tp).starts_with(plugin_can);
-    }
-    true
 }
 
 fn main() {
@@ -678,8 +799,12 @@ fn main() {
             });
         }
 
+        let mut token_cache: BTreeMap<PathBuf, Vec<PyTok>> = BTreeMap::new();
+        let mut canon_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let repo_can = canonical_cached(&repo, &mut canon_cache);
+
         for plugin_dir in sources {
-            let plugin_can = canonical_or(&plugin_dir);
+            let plugin_can = canonical_cached(&plugin_dir, &mut canon_cache);
             let plugin_name = plugin_dir
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -687,31 +812,30 @@ fn main() {
                 .to_string();
             let router = plugin_dir.join("skills").join(&plugin_name).join("SKILL.md");
             if !router.is_file() {
+                let r_rel = rel_posix_cached(&router, &repo_can, &mut canon_cache);
                 findings.push(Finding {
                     code: "ROUTER_MISSING",
                     severity: "error",
-                    file: rel_posix(&router, &repo),
+                    file: r_rel.clone(),
                     line: 0,
                     message: format!("Router skill not found for plugin '{}'.", plugin_name),
-                    fix: format!(
-                        "Create {} with a routing table to playbooks/*.md.",
-                        rel_posix(&router, &repo)
-                    ),
+                    fix: format!("Create {} with a routing table to playbooks/*.md.", r_rel),
                 });
                 continue;
             }
 
+            let router_rel = rel_posix_cached(&router, &repo_can, &mut canon_cache);
             let router_raw = fs::read_to_string(&router).unwrap_or_default();
             let mut routed_playbooks: BTreeSet<PathBuf> = BTreeSet::new();
 
             for hit in extract_references(&router_raw) {
                 refs_checked += 1;
                 let tp = plugin_dir.join(&hit.target);
-                if !is_within_plugin(&plugin_can, &hit.target, &tp) {
+                if !is_within_plugin_cached(&plugin_can, &hit.target, &tp, &mut canon_cache) {
                     findings.push(Finding {
                         code: "PATH_ESCAPE",
                         severity: "error",
-                        file: rel_posix(&router, &repo),
+                        file: router_rel.clone(),
                         line: hit.line,
                         message: format!("Reference '{}' escapes plugin root directory.", hit.target),
                         fix: "Keep all internal plugin references strictly inside the plugin source directory.".to_string(),
@@ -719,28 +843,24 @@ fn main() {
                     continue;
                 }
                 if !tp.exists() {
+                    let tp_rel = rel_posix_cached(&tp, &repo_can, &mut canon_cache);
                     findings.push(Finding {
                         code: "BROKEN_REF",
                         severity: "error",
-                        file: rel_posix(&router, &repo),
+                        file: router_rel.clone(),
                         line: hit.line,
                         message: format!("Broken reference '{}' in router.", hit.target),
-                        fix: format!(
-                            "Create {} or fix the path in {}:{}.",
-                            rel_posix(&tp, &repo),
-                            rel_posix(&router, &repo),
-                            hit.line
-                        ),
+                        fix: format!("Create {} or fix the path in {}:{}.", tp_rel, router_rel, hit.line),
                     });
                     continue;
                 }
                 if hit.target.starts_with("playbooks/") && hit.target.ends_with(".md") {
-                    routed_playbooks.insert(canonical_or(&tp));
+                    routed_playbooks.insert(canonical_cached(&tp, &mut canon_cache));
                 } else if hit.target.starts_with("modules/") || hit.target.starts_with("principles/") {
                     findings.push(Finding {
                         code: "ROUTER_BYPASS_PLAYBOOK",
                         severity: "error",
-                        file: rel_posix(&router, &repo),
+                        file: router_rel.clone(),
                         line: hit.line,
                         message: format!(
                             "Router references '{}' directly instead of routing through a playbook.",
@@ -755,7 +875,7 @@ fn main() {
                 findings.push(Finding {
                     code: "ROUTER_NO_PLAYBOOK",
                     severity: "error",
-                    file: rel_posix(&router, &repo),
+                    file: router_rel.clone(),
                     line: 1,
                     message: "Router does not reference any playbook under playbooks/*.md.".to_string(),
                     fix: "Add at least one concrete `playbooks/<name>.md` entry to the router table.".to_string(),
@@ -768,19 +888,20 @@ fn main() {
 
             for pb in list_files_with_ext(&plugin_dir.join("playbooks"), "md") {
                 playbooks += 1;
-                let pb_can = canonical_or(&pb);
+                let pb_can = canonical_cached(&pb, &mut canon_cache);
+                let pb_rel = rel_posix_cached(&pb, &repo_can, &mut canon_cache);
                 let pb_raw = fs::read_to_string(&pb).unwrap_or_default();
                 if !routed_playbooks.contains(&pb_can) {
                     findings.push(Finding {
                         code: "ORPHAN_FILE",
                         severity: "error",
-                        file: rel_posix(&pb, &repo),
+                        file: pb_rel.clone(),
                         line: 0,
                         message: "Playbook is not reachable from the router SKILL.md.".to_string(),
                         fix: format!(
                             "Add `playbooks/{}` to {} or remove the unused playbook.",
                             pb.file_name().unwrap_or_default().to_string_lossy(),
-                            rel_posix(&router, &repo)
+                            router_rel
                         ),
                     });
                 }
@@ -789,11 +910,11 @@ fn main() {
                 for hit in extract_references(&pb_raw) {
                     refs_checked += 1;
                     let tp = plugin_dir.join(&hit.target);
-                    if !is_within_plugin(&plugin_can, &hit.target, &tp) {
+                    if !is_within_plugin_cached(&plugin_can, &hit.target, &tp, &mut canon_cache) {
                         findings.push(Finding {
                             code: "PATH_ESCAPE",
                             severity: "error",
-                            file: rel_posix(&pb, &repo),
+                            file: pb_rel.clone(),
                             line: hit.line,
                             message: format!("Reference '{}' escapes plugin root directory.", hit.target),
                             fix: "Keep all internal plugin references strictly inside the plugin source directory.".to_string(),
@@ -801,13 +922,14 @@ fn main() {
                         continue;
                     }
                     if !tp.exists() {
+                        let tp_rel = rel_posix_cached(&tp, &repo_can, &mut canon_cache);
                         findings.push(Finding {
                             code: "BROKEN_REF",
                             severity: "error",
-                            file: rel_posix(&pb, &repo),
+                            file: pb_rel.clone(),
                             line: hit.line,
                             message: format!("Broken reference '{}' in playbook.", hit.target),
-                            fix: format!("Create {} or correct the reference.", rel_posix(&tp, &repo)),
+                            fix: format!("Create {} or correct the reference.", tp_rel),
                         });
                         continue;
                     }
@@ -815,7 +937,7 @@ fn main() {
                         findings.push(Finding {
                             code: "PLAYBOOK_CHAIN",
                             severity: "error",
-                            file: rel_posix(&pb, &repo),
+                            file: pb_rel.clone(),
                             line: hit.line,
                             message: format!(
                                 "Playbook references another playbook '{}', violating shallow 1-hop depth.",
@@ -826,7 +948,7 @@ fn main() {
                         continue;
                     }
                     if routed_playbooks.contains(&pb_can) {
-                        let tp_can = canonical_or(&tp);
+                        let tp_can = canonical_cached(&tp, &mut canon_cache);
                         reachable.insert(tp_can.clone());
                         if hit.target.starts_with("modules/") && hit.target.ends_with(".md") {
                             pb_mods_seen.insert(tp_can);
@@ -837,16 +959,18 @@ fn main() {
                     *module_usage.entry(mp).or_insert(0) += 1;
                 }
 
-                // Pure-Rust bash CLI flag cross-check against add_argument declarations
                 for (script_rel, flags, lineno) in extract_shell_invocations(&pb_raw) {
                     let sp = plugin_dir.join(&script_rel);
                     if !sp.is_file() {
                         continue;
                     }
-                    let sp_can = canonical_or(&sp);
-                    let declared = cli_flag_cache
-                        .entry(sp_can.clone())
-                        .or_insert_with(|| declared_cli_flags(&sp_can));
+                    let sp_can = canonical_cached(&sp, &mut canon_cache);
+                    let declared = cli_flag_cache.entry(sp_can.clone()).or_insert_with(|| {
+                        let toks = token_cache.entry(sp_can.clone()).or_insert_with(|| {
+                            tokenize_python(&fs::read_to_string(&sp_can).unwrap_or_default())
+                        });
+                        declared_cli_flags_from_tokens(toks)
+                    });
                     if !declared.is_empty() {
                         for flag in flags {
                             if !declared.contains(&flag) {
@@ -854,7 +978,7 @@ fn main() {
                                 findings.push(Finding {
                                     code: "INVALID_CLI_FLAG",
                                     severity: "error",
-                                    file: rel_posix(&pb, &repo),
+                                    file: pb_rel.clone(),
                                     line: lineno,
                                     message: format!(
                                         "Playbook invokes `{}` with undeclared CLI flag `{}`.",
@@ -874,13 +998,14 @@ fn main() {
             for &(folder, is_mod) in &[("modules", true), ("principles", false)] {
                 for md in list_files_with_ext(&plugin_dir.join(folder), "md") {
                     if is_mod { modules += 1; } else { principles += 1; }
-                    let can = canonical_or(&md);
+                    let can = canonical_cached(&md, &mut canon_cache);
+                    let md_rel = rel_posix_cached(&md, &repo_can, &mut canon_cache);
                     let fname = md.file_name().unwrap_or_default().to_string_lossy().to_string();
                     if !reachable.contains(&can) {
                         findings.push(Finding {
                             code: "ORPHAN_FILE",
                             severity: "error",
-                            file: rel_posix(&md, &repo),
+                            file: md_rel.clone(),
                             line: 0,
                             message: format!(
                                 "{} file is not referenced by any routed playbook.",
@@ -895,7 +1020,7 @@ fn main() {
                         findings.push(Finding {
                             code: "SINGLE_USE_MODULE",
                             severity: "error",
-                            file: rel_posix(&md, &repo),
+                            file: md_rel.clone(),
                             line: 0,
                             message: format!("Module 'modules/{}' is referenced by only 1 routed playbook.", fname),
                             fix: "Inline single-playbook steps into that playbook per principles/split-by-trigger-and-reuse.md.".to_string(),
@@ -905,11 +1030,11 @@ fn main() {
                     for hit in extract_references(&raw_leaf) {
                         refs_checked += 1;
                         let tp = plugin_dir.join(&hit.target);
-                        if !is_within_plugin(&plugin_can, &hit.target, &tp) {
+                        if !is_within_plugin_cached(&plugin_can, &hit.target, &tp, &mut canon_cache) {
                             findings.push(Finding {
                                 code: "PATH_ESCAPE",
                                 severity: "error",
-                                file: rel_posix(&md, &repo),
+                                file: md_rel.clone(),
                                 line: hit.line,
                                 message: format!("Reference '{}' escapes plugin root directory.", hit.target),
                                 fix: "Keep all internal plugin references strictly inside the plugin source directory.".to_string(),
@@ -920,16 +1045,16 @@ fn main() {
                             findings.push(Finding {
                                 code: "BROKEN_REF",
                                 severity: "error",
-                                file: rel_posix(&md, &repo),
+                                file: md_rel.clone(),
                                 line: hit.line,
                                 message: format!("Broken reference '{}' in leaf document.", hit.target),
-                                fix: format!("Fix or remove the broken reference in {}:{}.", rel_posix(&md, &repo), hit.line),
+                                fix: format!("Fix or remove the broken reference in {}:{}.", md_rel, hit.line),
                             });
                         } else if hit.target.ends_with(".md") {
                             findings.push(Finding {
                                 code: "DEPTH_EXCEEDED",
                                 severity: "error",
-                                file: rel_posix(&md, &repo),
+                                file: md_rel.clone(),
                                 line: hit.line,
                                 message: format!(
                                     "Leaf document '{}/{}' references markdown '{}' (depth > 1).",
@@ -944,12 +1069,13 @@ fn main() {
 
             for sf in list_files_with_ext(&plugin_dir.join("schemas"), "json") {
                 schemas += 1;
-                if !reachable.contains(&canonical_or(&sf)) {
+                if !reachable.contains(&canonical_cached(&sf, &mut canon_cache)) {
                     let fname = sf.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    let sf_rel = rel_posix_cached(&sf, &repo_can, &mut canon_cache);
                     findings.push(Finding {
                         code: "ORPHAN_FILE",
                         severity: "error",
-                        file: rel_posix(&sf, &repo),
+                        file: sf_rel,
                         line: 0,
                         message: "Schema file is not referenced by any routed playbook.".to_string(),
                         fix: format!(
@@ -967,24 +1093,33 @@ fn main() {
                     continue;
                 }
                 scripts += 1;
-                if !reachable.contains(&canonical_or(&pyf)) {
+                let py_can = canonical_cached(&pyf, &mut canon_cache);
+                if !reachable.contains(&py_can) {
+                    let py_rel = rel_posix_cached(&pyf, &repo_can, &mut canon_cache);
                     findings.push(Finding {
                         code: "ORPHAN_FILE",
                         severity: "error",
-                        file: rel_posix(&pyf, &repo),
+                        file: py_rel,
                         line: 0,
                         message: "Gate/helper script is not invoked by any routed playbook.".to_string(),
                         fix: format!("Add `scripts/{}` to the relevant playbook gate step or delete it.", fname),
                     });
                 } else {
-                    for m in imported_lib_modules(&pyf) {
+                    let toks = token_cache.entry(py_can.clone()).or_insert_with(|| {
+                        tokenize_python(&fs::read_to_string(&py_can).unwrap_or_default())
+                    });
+                    for m in imported_lib_modules_from_tokens(toks) {
                         used_libs.insert(m);
                     }
                 }
             }
 
             for hpy in list_files_with_ext(&plugin_dir.join("hooks"), "py") {
-                for m in imported_lib_modules(&hpy) {
+                let h_can = canonical_cached(&hpy, &mut canon_cache);
+                let toks = token_cache.entry(h_can.clone()).or_insert_with(|| {
+                    tokenize_python(&fs::read_to_string(&h_can).unwrap_or_default())
+                });
+                for m in imported_lib_modules_from_tokens(toks) {
                     used_libs.insert(m);
                 }
             }
@@ -1010,7 +1145,11 @@ fn main() {
                 }
                 while let Some(cur) = queue.pop_front() {
                     if let Some(path) = lib_files.get(&cur) {
-                        for nxt in imported_lib_modules(path) {
+                        let p_can = canonical_cached(path, &mut canon_cache);
+                        let toks = token_cache.entry(p_can.clone()).or_insert_with(|| {
+                            tokenize_python(&fs::read_to_string(&p_can).unwrap_or_default())
+                        });
+                        for nxt in imported_lib_modules_from_tokens(toks) {
                             if lib_files.contains_key(&nxt) && visited.insert(nxt.clone()) {
                                 queue.push_back(nxt);
                             }
@@ -1019,10 +1158,11 @@ fn main() {
                 }
                 for (stem, lib_path) in &lib_files {
                     if !visited.contains(stem) {
+                        let lp_rel = rel_posix_cached(lib_path, &repo_can, &mut canon_cache);
                         findings.push(Finding {
                             code: "ORPHAN_FILE",
                             severity: "error",
-                            file: rel_posix(lib_path, &repo),
+                            file: lp_rel,
                             line: 0,
                             message: "Library module under scripts/lib/ is never imported by any active script.".to_string(),
                             fix: format!("Import `lib.{}` from a script or remove the unused module.", stem),

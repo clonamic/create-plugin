@@ -22,5 +22,6 @@ Classify the request and open one playbook below. Keep all procedures and gates 
 ## 라우팅 규칙
 
 - Read the matched playbook in full before opening modules, principles, or running scripts.
+- Boundary disambiguation: new repo -> `create`; adding one unit to a structured repo -> `extend`; restructuring a legacy/monolith repo -> `audit-refactor`; verify without bumping version -> `build-verify`; bump/tag/push -> `release`; gate latency benchmark/Rust -> `rustify`; general baseline-gated cycle -> `improve`.
 - For multi-category requests, run the upstream playbook first and pass its verified artifacts forward.
 - Never advance past a script gate returning a non-zero exit code.

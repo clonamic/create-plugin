@@ -34,7 +34,10 @@ from lib.report import Finding, build_report, emit_report, plugin_root_from
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 CHANGELOG_HEADING_RE = re.compile(r"^##\s+(\d+\.\d+\.\d+)(?:\s+\([^)]+\))?\s*$", re.M)
 AI_TRACE_RE = re.compile(
-    r"(?:co-authored-by:.*(?:claude|anthropic|openai|codex|cursor|copilot|gemini|bot|ai)|generated\s+with|assisted\s+by)",
+    r"(?:co-authored-by:.*(?:claude|anthropic|openai|codex|cursor|copilot|gemini|antigravity|grok|opencode|bot|ai)"
+    r"|signed-off-by:.*(?:bot|claude|codex|gemini|copilot)"
+    r"|generated\s+(?:with|by)\s+(?:claude|ai|chatgpt|codex|gemini|copilot|antigravity|grok)"
+    r"|generated\s+with|assisted\s+by|🤖)",
     re.I,
 )
 BOT_IDENT_RE = re.compile(r"(?:anthropic|noreply@openai|claude|copilot|gemini|\[bot\]|codex)", re.I)
@@ -141,8 +144,21 @@ def run_check(repo: Path) -> tuple[list[Finding], dict[str, Any], bool]:
         )
     else:
         cl_text = cl_path.read_text(encoding="utf-8")
-        m = CHANGELOG_HEADING_RE.search(cl_text)
-        top_cl_ver = m.group(1) if m else None
+        all_headings = CHANGELOG_HEADING_RE.findall(cl_text)
+        top_cl_ver = all_headings[0] if all_headings else None
+        if len(all_headings) != len(set(all_headings)):
+            seen_h: set[str] = set()
+            dups = sorted({h for h in all_headings if h in seen_h or seen_h.add(h)})
+            findings.append(
+                Finding(
+                    code="DUPLICATE_CHANGELOG_VERSION",
+                    severity="error",
+                    file="CHANGELOG.md",
+                    line=1,
+                    message=f"Duplicate version heading(s) in CHANGELOG.md: {dups}",
+                    fix="Merge or remove duplicate version headings in CHANGELOG.md.",
+                )
+            )
         if top_cl_ver != ver:
             findings.append(
                 Finding(
@@ -217,7 +233,24 @@ def run_bump_patch(repo: Path, notes: list[str], date_str: str) -> tuple[list[Fi
             False,
         )
 
-    for n in notes:
+    cleaned_notes = [line.strip() for line in notes if line.strip()]
+    if not cleaned_notes:
+        return (
+            [
+                Finding(
+                    code="EMPTY_RELEASE_NOTE",
+                    severity="error",
+                    file="CHANGELOG.md",
+                    line=0,
+                    message="At least one non-empty --note bullet is required for --bump-patch.",
+                    fix="Pass a descriptive technical summary via --note.",
+                )
+            ],
+            {},
+            False,
+        )
+
+    for n in cleaned_notes:
         if AI_TRACE_RE.search(n):
             return (
                 [
@@ -238,7 +271,7 @@ def run_bump_patch(repo: Path, notes: list[str], date_str: str) -> tuple[list[Fi
     new_ver = f"{major}.{minor}.{patch + 1}"
     (repo / "VERSION").write_text(f"{new_ver}\n", encoding="utf-8")
 
-    bullets = "\n".join(f"- {line.strip()}" for line in notes if line.strip())
+    bullets = "\n".join(f"- {line}" for line in cleaned_notes)
     section = f"## {new_ver} ({date_str})\n\n{bullets}\n"
     cl_path = repo / "CHANGELOG.md"
     if cl_path.is_file():

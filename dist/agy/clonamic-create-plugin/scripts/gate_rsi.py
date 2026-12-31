@@ -68,13 +68,24 @@ def measure_snapshot(repo: Path, *, skip_tests: bool = False) -> dict[str, Any]:
     version_file = repo / "VERSION"
     version = version_file.read_text(encoding="utf-8").strip() if version_file.is_file() else "0.0.0"
 
-    t0 = time.perf_counter()
+    # 1 warmup + 3-run median eliminates single-shot OS scheduling jitter
     g_f, _, _ = gate_graph.run(repo)
     h_f, h_m, _ = gate_core_hygiene.run(repo)
     b_f, _, _ = build_wrappers.run(repo, out=None, check=True)
     d_f, _, _ = gate_dist_validate.run(repo, skip_cli=True)
     p_f, _, p_err = gate_publish.run(repo)
-    gate_total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    samples_ms: list[float] = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        gate_graph.run(repo)
+        gate_core_hygiene.run(repo)
+        build_wrappers.run(repo, out=None, check=True)
+        gate_dist_validate.run(repo, skip_cli=True)
+        gate_publish.run(repo)
+        samples_ms.append((time.perf_counter() - t0) * 1000.0)
+    samples_ms.sort()
+    gate_total_ms = round(samples_ms[1], 2)
 
     all_gate_errors = [
         f

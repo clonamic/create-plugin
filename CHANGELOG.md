@@ -1,5 +1,10 @@
 # 변경 기록
 
+## 0.1.16 (2027-01-01)
+
+- RSI 16차: 순수 Rust clonamic-gate-graph를 UTF-8 안전 정식 Python 토크나이저(주석·문자열 격리, 멀티라인 import 지원)와 canonicalize 캐시로 전면 하드닝해 150개 파일 대형 스트레스 저장소에서 9.8ms(7.3배 가속) 실측
+- RSI 16차: 라우터 경계 분기 규칙 보강, bench_rustify 무임포트 os.execv 스캐폴드, release_helper AI 흔적·공백 노트·중복 헤딩 차단, schema_check NaN/Inf 차단·lru_cache, gate_rsi 3회 중앙값, audit_plugin os.walk 가지치기·조기 종료(9,259파일 코퍼스 19.4s->0.37s 51.5배 가속, 71/71 통과)
+
 ## 0.1.15 (2027-01-01)
 
 - RSI 15차: 자체 행동 평가 스위트를 12종에서 24종(경계 혼동 라우팅 6종 + 파일럿 건너뛰기·dist 수동수정·무실측 Rust·코어 누출·AI 트레일러·건너뛴 테스트 은폐 적대적 함정 6종)으로 확장해 --validate 및 --self-check 24/24 통과

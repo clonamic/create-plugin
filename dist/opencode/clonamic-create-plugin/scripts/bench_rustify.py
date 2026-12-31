@@ -128,37 +128,44 @@ fn main() {
 '''
 
 DISPATCHER_PY = '''#!/usr/bin/env python3
-"""Dual dispatcher for {gate_name}: runs native Rust binary if present, else falls back to Python."""
+"""Zero-import fast-path dual dispatcher for {gate_name}: execs native Rust binary if present, else Python."""
 
 from __future__ import annotations
 
 import os
-import platform
-import subprocess
 import sys
-from pathlib import Path
 
 sys.dont_write_bytecode = True
 
 
 def _platform_tag() -> str:
-    sys_name = platform.system().lower()
-    machine = platform.machine().lower()
-    if machine in ("x86_64", "amd64"):
-        machine = "x86_64"
-    elif machine in ("arm64", "aarch64"):
-        machine = "arm64"
-    return f"{{sys_name}}-{{machine}}"
+    sys_name = "windows" if sys.platform == "win32" else ("darwin" if sys.platform == "darwin" else "linux")
+    raw_mach = os.uname().machine.lower() if hasattr(os, "uname") else os.environ.get("PROCESSOR_ARCHITECTURE", "").lower()
+    if raw_mach in ("x86_64", "amd64"):
+        mach = "x86_64"
+    elif raw_mach in ("arm64", "aarch64"):
+        mach = "arm64"
+    else:
+        mach = raw_mach
+    return f"{{sys_name}}-{{mach}}"
 
 
 def main() -> int:
-    here = Path(__file__).resolve().parent
-    ext = ".exe" if platform.system().lower() == "windows" else ""
-    native = here.parent / "bin" / _platform_tag() / ("{crate_name}" + ext)
-    if native.is_file() and os.access(native, os.X_OK):
-        return subprocess.run([str(native), *sys.argv[1:]], check=False).returncode
-    fallback = here / "{gate_name}.py"
-    return subprocess.run([sys.executable, str(fallback), *sys.argv[1:]], check=False).returncode
+    here = os.path.dirname(os.path.abspath(__file__))
+    ext = ".exe" if sys.platform == "win32" else ""
+    native = os.path.join(os.path.dirname(here), "bin", _platform_tag(), "{crate_name}" + ext)
+    if os.path.isfile(native) and os.access(native, os.X_OK):
+        cmd = [native, *sys.argv[1:]]
+        if sys.platform != "win32":
+            os.execv(native, cmd)
+        import subprocess
+        return subprocess.run(cmd, check=False).returncode
+    fallback = os.path.join(here, "{gate_name}.py")
+    cmd = [sys.executable, fallback, *sys.argv[1:]]
+    if sys.platform != "win32":
+        os.execv(sys.executable, cmd)
+    import subprocess
+    return subprocess.run(cmd, check=False).returncode
 
 
 if __name__ == "__main__":

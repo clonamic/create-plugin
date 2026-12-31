@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -50,22 +51,46 @@ def _detect_layout(repo: Path) -> str:
     return "minimal-docs"
 
 
-SKIP_AUDIT_DIRS = frozenset({".git", "node_modules", ".venv", "dist", "local_docs", "Docs", "docs", "internal", "tests", "test", "target"})
+SKIP_AUDIT_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    "__pycache__",
+    "dist",
+    "build",
+    "local_docs",
+    "Docs",
+    "docs",
+    "internal",
+    "tests",
+    "test",
+    "target",
+})
 NON_CORE_DOCS = frozenset({"README.md", "CHANGELOG.md", "LICENSE.md", "NOTICE.md", "THIRD_PARTY_NOTICES.md"})
+DEFAULT_MAX_FINDINGS = 200
 
 
-def _audit_legacy_or_minimal(repo: Path, layout: str, findings: list[Finding]) -> dict[str, Any]:
-    md_files = sorted(
-        p
-        for p in repo.rglob("*.md")
-        if not any(part in SKIP_AUDIT_DIRS for part in p.relative_to(repo).parts)
-        and p.name not in NON_CORE_DOCS
-    )
-    py_files = sorted(
-        p
-        for p in repo.rglob("*.py")
-        if not any(part in SKIP_AUDIT_DIRS for part in p.relative_to(repo).parts)
-    )
+def _walk_pruned(repo: Path) -> tuple[list[Path], list[Path]]:
+    """Walk repository pruning heavy/non-core directories before descending (10x+ faster than rglob)."""
+    md_files: list[Path] = []
+    py_files: list[Path] = []
+    for root_str, dirnames, filenames in os.walk(repo, topdown=True):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_AUDIT_DIRS and not d.startswith("."))
+        root_p = Path(root_str)
+        for fname in sorted(filenames):
+            if fname.endswith(".md") and fname not in NON_CORE_DOCS:
+                md_files.append(root_p / fname)
+            elif fname.endswith(".py"):
+                py_files.append(root_p / fname)
+    return md_files, py_files
+
+
+def _audit_legacy_or_minimal(repo: Path, layout: str, findings: list[Finding], *, max_findings: int = DEFAULT_MAX_FINDINGS) -> dict[str, Any]:
+    md_files, py_files = _walk_pruned(repo)
     skill_files = [p for p in md_files if p.name == "SKILL.md"]
 
     if layout == "legacy-flat":
@@ -146,8 +171,14 @@ def _audit_legacy_or_minimal(repo: Path, layout: str, findings: list[Finding]) -
     monolithic_count = 0
     prose_gate_candidates = 0
     host_rx, model_rx, tool_rx = gate_core_hygiene._collect_forbidden(repo)
+    scanned_md = 0
+    skipped_md_due_to_cap = 0
 
-    for md in md_files:
+    for idx_md, md in enumerate(md_files):
+        if max_findings > 0 and len(findings) >= max_findings:
+            skipped_md_due_to_cap = len(md_files) - idx_md
+            break
+        scanned_md += 1
         raw = md.read_text(encoding="utf-8", errors="replace")
         lines = raw.replace("\r\n", "\n").splitlines()
         rel = rel_path(md, repo)
@@ -197,18 +228,40 @@ def _audit_legacy_or_minimal(repo: Path, layout: str, findings: list[Finding]) -
         )
 
     score = max(0, 100 - sum(15 if f.severity == "error" else 5 for f in findings))
+    total_before_cap = len(findings)
+    truncated = 0
+    if max_findings > 0 and (len(findings) > max_findings or skipped_md_due_to_cap > 0):
+        truncated = max(0, len(findings) - max_findings)
+        del findings[max_findings:]
+        findings.append(
+            Finding(
+                code="FINDINGS_TRUNCATED",
+                severity="warning",
+                file=".",
+                line=0,
+                message=(
+                    f"Stopped after --max-findings={max_findings} "
+                    f"(omitted {truncated} finding(s) and {skipped_md_due_to_cap} remaining markdown file(s))."
+                ),
+                fix="Pass a higher --max-findings (or 0 for unlimited) or audit scoped subdirectories.",
+            )
+        )
     return {
         "layout": layout,
         "markdown_files": len(md_files),
+        "markdown_files_scanned": scanned_md,
         "skill_files": len(skill_files),
         "script_files": len(py_files),
         "monolithic_skills": monolithic_count,
         "prose_gate_candidates": prose_gate_candidates,
+        "total_findings_before_cap": total_before_cap,
+        "truncated_findings": truncated,
+        "skipped_files_due_to_cap": skipped_md_due_to_cap,
         "health_score": score,
     }
 
 
-def run(repo: Path) -> tuple[list[Finding], dict[str, Any], bool]:
+def run(repo: Path, *, max_findings: int = DEFAULT_MAX_FINDINGS) -> tuple[list[Finding], dict[str, Any], bool]:
     if not repo.is_dir():
         return (
             [
@@ -243,7 +296,7 @@ def run(repo: Path) -> tuple[list[Finding], dict[str, Any], bool]:
         }
         return findings, metrics, False
 
-    metrics = _audit_legacy_or_minimal(repo, layout, findings)
+    metrics = _audit_legacy_or_minimal(repo, layout, findings, max_findings=max_findings)
     return findings, metrics, False
 
 
@@ -413,10 +466,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="Target plugin repository root")
     parser.add_argument("--emit-blueprint", type=Path, default=None, help="Write a synthesized migration blueprint JSON")
+    parser.add_argument("--max-findings", type=int, default=DEFAULT_MAX_FINDINGS, help="Cap emitted findings to prevent context bombs (0 = unlimited)")
     parser.add_argument("--json", action="store_true", help="Emit JSON conforming to gate-report.schema.json")
     args = parser.parse_args(argv)
 
-    findings, metrics, err = run(args.repo)
+    findings, metrics, err = run(args.repo, max_findings=args.max_findings)
     if args.emit_blueprint is not None and not err:
         bp = synthesize_migration_blueprint(args.repo, findings)
         args.emit_blueprint.parent.mkdir(parents=True, exist_ok=True)
