@@ -1,0 +1,476 @@
+#!/usr/bin/env python3
+"""Scaffold a service-grade plugin repository from a validated blueprint JSON.
+
+Enforces pilot-first construction:
+  --pilot <workflow-id>          Initialize repository + 1 pilot workflow only
+  --add-workflow <workflow-id>   Add one remaining workflow into an existing repository
+
+Exit codes:
+  0: scaffolded cleanly
+  1: blueprint validation failed or workflow selection invalid
+  2: usage or filesystem error
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+if sys.version_info < (3, 12):
+    sys.exit("scaffold_plugin.py requires Python 3.12+.")
+
+sys.dont_write_bytecode = True
+
+import gate_blueprint
+from lib.report import Finding, build_report, emit_report, plugin_root_from
+
+DEFAULT_GITIGNORE = """/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/VERSION
+!/CHANGELOG.md
+!/.claude-plugin/
+/.claude-plugin/*
+!/.claude-plugin/marketplace.json
+!/.agents/
+/.agents/*
+!/.agents/plugins/
+/.agents/plugins/*
+!/.agents/plugins/marketplace.json
+!/hosts/
+!/source/
+!/dist/
+
+.DS_Store
+Thumbs.db
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+node_modules/
+target/
+*.log
+tests/
+test/
+Docs/
+local_docs/
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+GEMINI.md
+.claude/
+.codex/
+.cursor/
+.grok/
+.gemini/
+.opencode/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+*.zip
+*.tgz
+*.bak
+*.sqlite
+*.db
+"""
+
+MIT_LICENSE = """MIT License
+
+Copyright (c) 2026 {author}
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+"""
+
+GATE_STUB = '''#!/usr/bin/env python3
+"""Deterministic gate script: {script_name}."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+if sys.version_info < (3, 12):
+    sys.exit("{script_name} requires Python 3.12+.")
+
+sys.dont_write_bytecode = True
+
+from lib.report import Finding, build_report, emit_report, plugin_root_from
+
+
+def run(repo: Path) -> tuple[list[Finding], dict[str, object], bool]:
+    if not repo.is_dir():
+        return (
+            [
+                Finding(
+                    code="REPO_NOT_FOUND",
+                    severity="error",
+                    file=str(repo),
+                    line=0,
+                    message=f"Target repository not found: {{repo}}",
+                    fix="Pass a valid directory via --repo.",
+                )
+            ],
+            {{}},
+            True,
+        )
+    # Replace placeholder check with deterministic domain assertions.
+    return [], {{"checked": True}}, False
+
+
+def main(argv: list[str] | None = None) -> int:
+    started = time.perf_counter()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", type=Path, default=Path.cwd())
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    findings, metrics, err = run(args.repo)
+    report = build_report("{gate_name}", args.repo, findings, metrics, started, error_mode=err)
+    schema = plugin_root_from(__file__) / "schemas" / "gate-report.schema.json"
+    return emit_report(report, as_json=args.json, schema_path=schema)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def _render_playbook(wf: dict[str, Any]) -> str:
+    lines = [
+        "---",
+        f"name: {wf['title']}",
+        "kind: playbook",
+        f"when: {wf['trigger']}",
+        "---",
+        "",
+        f"# {wf['title']}",
+        "",
+        "Run each step in sequence. Never advance past a failing script gate.",
+        "",
+    ]
+    for step in wf["steps"]:
+        lines.append(f"## {step['id']}. {step['name']}")
+        lines.append("")
+        lines.append(f"- Trigger: {step['branch_condition']}")
+        if step["skills"]:
+            refs = ", ".join(f"`{s if s.endswith('.md') else s + '.md'}`" for s in step["skills"])
+            lines.append(f"- Modules and principles: {refs}.")
+        if step.get("schema_path"):
+            lines.append(f"- Schema: `{step['schema_path']}`.")
+        if step["script_gate"] and step.get("script_path"):
+            lines.append("- Gate command:")
+            lines.append("")
+            lines.append("```bash")
+            lines.append(f"python3 <plugin-root>/{step['script_path']} --repo <repo> --json")
+            lines.append("```")
+            lines.append("")
+        lines.append(f"- Pass condition: {step['pass_condition']}")
+        lines.append(f"- On failure: Return to **{step['on_fail_goto']}** and fix the reported findings.")
+        lines.append("")
+    lines.append("## 보고")
+    lines.append("")
+    lines.append("보고에는 실행한 단계와 통과한 게이트 수, 남은 항목을 평문 한국어로 적는다.")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _render_router(plugin: dict[str, Any], active_workflows: list[dict[str, Any]]) -> str:
+    rows = [
+        f"| {wf['title']} | {wf['trigger']} | `playbooks/{wf['id']}.md` |"
+        for wf in active_workflows
+    ]
+    return "\n".join(
+        [
+            "---",
+            f"name: {plugin['name']}",
+            f"description: {plugin['summary']}",
+            "---",
+            "",
+            f"# {plugin['name']} 라우터",
+            "",
+            "Classify the request and open exactly one playbook below. Keep all procedures and gates inside the selected playbook.",
+            "",
+            "| 작업 종류 | 언제 여는가 | 플레이북 |",
+            "|---|---|---|",
+            *rows,
+            "",
+            "## 라우팅 규칙",
+            "",
+            "- Read the matched playbook in full before running any script gate.",
+            "- Never skip a gate returning a non-zero exit code.",
+            "",
+        ]
+    )
+
+
+def _write_workflow_assets(
+    plugin_dir: Path,
+    blueprint: dict[str, Any],
+    wf: dict[str, Any],
+    created: list[str],
+) -> None:
+    pb_path = plugin_dir / "playbooks" / f"{wf['id']}.md"
+    pb_path.parent.mkdir(parents=True, exist_ok=True)
+    pb_path.write_text(_render_playbook(wf), encoding="utf-8")
+    created.append(f"playbooks/{wf['id']}.md")
+
+    mod_map = {m["id"]: m for m in blueprint["modules"]}
+    pr_map = {p["id"]: p for p in blueprint["principles"]}
+
+    for step in wf["steps"]:
+        for sk in step["skills"]:
+            norm = sk[:-3] if sk.endswith(".md") else sk
+            if norm.startswith("modules/"):
+                mid = norm.split("/", 1)[1]
+                m = mod_map[mid]
+                dest = plugin_dir / "modules" / f"{mid}.md"
+                if not dest.exists():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(
+                        f"---\nname: {m['title']}\nkind: module\nwhen: {m['when']}\n---\n\n# {m['title']}\n\n"
+                        "Define the reusable procedure here and return to the calling playbook step.\n",
+                        encoding="utf-8",
+                    )
+                    created.append(f"modules/{mid}.md")
+            elif norm.startswith("principles/"):
+                pid = norm.split("/", 1)[1]
+                p = pr_map[pid]
+                dest = plugin_dir / "principles" / f"{pid}.md"
+                if not dest.exists():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(
+                        f"---\nname: {p['title']}\nkind: principle\nwhen: {p['when']}\n---\n\n# {p['title']}\n\n"
+                        "State the decision criteria concisely so playbooks can apply this principle without ambiguity.\n",
+                        encoding="utf-8",
+                    )
+                    created.append(f"principles/{pid}.md")
+
+        if step.get("schema_path"):
+            sp = plugin_dir / step["schema_path"]
+            if not sp.exists():
+                sp.parent.mkdir(parents=True, exist_ok=True)
+                sp.write_text(
+                    json.dumps(
+                        {
+                            "$schema": "https://json-schema.org/draft/2020-12/schema",
+                            "title": f"{wf['id']} {step['id']} Contract",
+                            "type": "object",
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                created.append(step["schema_path"])
+
+        if step["script_gate"] and step.get("script_path"):
+            sc = plugin_dir / step["script_path"]
+            if not sc.exists():
+                sc.parent.mkdir(parents=True, exist_ok=True)
+                sc.write_text(
+                    GATE_STUB.format(script_name=sc.name, gate_name=sc.stem),
+                    encoding="utf-8",
+                )
+                created.append(step["script_path"])
+
+
+def run(
+    blueprint_path: Path,
+    target_repo: Path,
+    *,
+    pilot_id: str | None,
+    add_workflow_id: str | None,
+) -> tuple[list[Finding], dict[str, Any], bool]:
+    bp_findings, _, bp_err = gate_blueprint.run(blueprint_path)
+    if bp_err or any(f.severity == "error" for f in bp_findings):
+        return bp_findings, {"scaffolded": False}, bp_err
+
+    blueprint = json.loads(blueprint_path.read_text(encoding="utf-8"))
+    plugin = blueprint["plugin"]
+    workflows = {w["id"]: w for w in blueprint["workflows"]}
+    created: list[str] = []
+
+    if pilot_id:
+        if pilot_id not in workflows:
+            return (
+                [
+                    Finding(
+                        code="UNKNOWN_PILOT_WORKFLOW",
+                        severity="error",
+                        file=str(blueprint_path),
+                        line=1,
+                        message=f"Workflow '{pilot_id}' does not exist in blueprint.",
+                        fix=f"Choose one of {sorted(workflows)}.",
+                    )
+                ],
+                {"scaffolded": False},
+                False,
+            )
+        if not workflows[pilot_id]["pilot"]:
+            return (
+                [
+                    Finding(
+                        code="WORKFLOW_NOT_MARKED_PILOT",
+                        severity="error",
+                        file=str(blueprint_path),
+                        line=1,
+                        message=f"Workflow '{pilot_id}' is not marked pilot=true in blueprint.",
+                        fix="Run --pilot with the workflow marked pilot=true.",
+                    )
+                ],
+                {"scaffolded": False},
+                False,
+            )
+
+        target_repo.mkdir(parents=True, exist_ok=True)
+        (target_repo / "VERSION").write_text(f"{plugin['version']}\n", encoding="utf-8")
+        (target_repo / "LICENSE").write_text(MIT_LICENSE.format(author=plugin["author"]), encoding="utf-8")
+        (target_repo / ".gitignore").write_text(DEFAULT_GITIGNORE, encoding="utf-8")
+        (target_repo / "CHANGELOG.md").write_text(f"# 변경 기록\n\n## {plugin['version']}\n\n- 초기 파일럿 구성.\n", encoding="utf-8")
+        (target_repo / "README.md").write_text(f"# {plugin['name']}\n\n{plugin['summary']}\n", encoding="utf-8")
+        created.extend(["VERSION", "LICENSE", ".gitignore", "CHANGELOG.md", "README.md"])
+
+        own_root = plugin_root_from(__file__)
+        hosts_src = own_root / "assets" / "hosts"
+        hosts_dst = target_repo / "hosts"
+        if hosts_dst.exists():
+            shutil.rmtree(hosts_dst)
+        shutil.copytree(hosts_src, hosts_dst)
+        for hf in sorted(hosts_dst.glob("*.json")):
+            hdata = json.loads(hf.read_text(encoding="utf-8"))
+            if "install" in hdata and "marketplace_name" in hdata["install"]:
+                hdata["install"]["marketplace_name"] = plugin["name"]
+                hf.write_text(json.dumps(hdata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        created.append("hosts/")
+
+        plugin_dir = target_repo / "source" / plugin["name"]
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        core_meta = {
+            "name": plugin["name"],
+            "description": plugin["summary"],
+            "author": {"name": plugin["author"]},
+            "license": plugin.get("license", "MIT"),
+            "keywords": plugin.get("keywords", []),
+        }
+        (plugin_dir / "plugin.json").write_text(json.dumps(core_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        lib_dst = plugin_dir / "scripts" / "lib"
+        lib_dst.mkdir(parents=True, exist_ok=True)
+        for lib_file in ("__init__.py", "report.py", "schema_check.py"):
+            shutil.copyfile(own_root / "scripts" / "lib" / lib_file, lib_dst / lib_file)
+        (plugin_dir / "schemas").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(
+            own_root / "schemas" / "gate-report.schema.json",
+            plugin_dir / "schemas" / "gate-report.schema.json",
+        )
+        created.extend(["source/plugin.json", "scripts/lib/", "schemas/gate-report.schema.json"])
+
+        wf = workflows[pilot_id]
+        _write_workflow_assets(plugin_dir, blueprint, wf, created)
+
+        router_path = plugin_dir / "skills" / plugin["name"] / "SKILL.md"
+        router_path.parent.mkdir(parents=True, exist_ok=True)
+        router_path.write_text(_render_router(plugin, [wf]), encoding="utf-8")
+        created.append(f"skills/{plugin['name']}/SKILL.md")
+
+        tests_dir = target_repo / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        (tests_dir / f"test_{pilot_id.replace('-', '_')}.py").write_text(
+            f'"""Pilot tests for {plugin["name"]} ({pilot_id})."""\n\nimport unittest\n\n'
+            f'class PilotTests(unittest.TestCase):\n    def test_placeholder(self) -> None:\n        self.assertTrue(True)\n',
+            encoding="utf-8",
+        )
+        created.append(f"tests/test_{pilot_id.replace('-', '_')}.py")
+        return [], {"mode": "pilot", "plugin": plugin["name"], "workflow": pilot_id, "created": created}, False
+
+    assert add_workflow_id is not None
+    if add_workflow_id not in workflows:
+        return (
+            [
+                Finding(
+                    code="UNKNOWN_WORKFLOW",
+                    severity="error",
+                    file=str(blueprint_path),
+                    line=1,
+                    message=f"Workflow '{add_workflow_id}' does not exist in blueprint.",
+                    fix=f"Choose one of {sorted(workflows)}.",
+                )
+            ],
+            {"scaffolded": False},
+            False,
+        )
+
+    plugin_dir = target_repo / "source" / plugin["name"]
+    if not (plugin_dir / "plugin.json").is_file():
+        return (
+            [
+                Finding(
+                    code="PILOT_NOT_INITIALIZED",
+                    severity="error",
+                    file=str(target_repo),
+                    line=0,
+                    message="Target repository has not been initialized with --pilot yet.",
+                    fix="Run scaffold_plugin.py --pilot <pilot-id> first.",
+                )
+            ],
+            {"scaffolded": False},
+            False,
+        )
+
+    wf = workflows[add_workflow_id]
+    _write_workflow_assets(plugin_dir, blueprint, wf, created)
+
+    existing_ids = {p.stem for p in (plugin_dir / "playbooks").glob("*.md")}
+    active = [w for w in blueprint["workflows"] if w["id"] in existing_ids]
+    router_path = plugin_dir / "skills" / plugin["name"] / "SKILL.md"
+    router_path.write_text(_render_router(plugin, active), encoding="utf-8")
+
+    return [], {"mode": "add-workflow", "plugin": plugin["name"], "workflow": add_workflow_id, "created": created}, False
+
+
+def main(argv: list[str] | None = None) -> int:
+    started = time.perf_counter()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--blueprint", type=Path, required=True, help="Validated blueprint JSON")
+    parser.add_argument("--target", type=Path, required=True, help="Target plugin repository root")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--pilot", type=str, help="Initialize repository with the pilot workflow id")
+    group.add_argument("--add-workflow", type=str, help="Add one additional workflow id after pilot passes")
+    parser.add_argument("--json", action="store_true", help="Emit JSON conforming to gate-report.schema.json")
+    args = parser.parse_args(argv)
+
+    findings, metrics, err = run(args.blueprint, args.target, pilot_id=args.pilot, add_workflow_id=args.add_workflow)
+    report = build_report("scaffold_plugin", args.target, findings, metrics, started, error_mode=err)
+    schema = plugin_root_from(__file__) / "schemas" / "gate-report.schema.json"
+    return emit_report(report, as_json=args.json, schema_path=schema)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

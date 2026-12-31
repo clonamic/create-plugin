@@ -1,0 +1,29 @@
+{
+  "host": "opencode",
+  "display_name": "OpenCode",
+  "checked": "OpenCode v2.6.6, 2026-12-31",
+  "manifest": {
+    "path": ".opencode-plugin/plugin.json",
+    "fields": ["name", "version", "description", "author", "license", "keywords"]
+  },
+  "extra": {
+    "index.js": "opencode/index.js"
+  },
+  "tools": {
+    "subagent": "subagent",
+    "question-card": "question",
+    "todo-list": ["todowrite"]
+  },
+  "detect": {
+    "command": "opencode"
+  },
+  "skill": {
+    "user-only": {
+      "frontmatter": {"disable-model-invocation": true}
+    }
+  },
+  "install": {
+    "method": "opencode-dir",
+    "target_dir": "~/.config/opencode/plugins"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "clonamic-create-plugin",
+  "owner": {
+    "name": "Clonamic"
+  },
+  "description": "Design, build, audit, verify, install, evaluate, optimize, and release service-grade agent plugins using a router, playbooks, reusable modules, principles, deterministic gate scripts, JSON schemas, and multi-host wrapper builds.",
+  "plugins": [
+    {
+      "name": "clonamic-create-plugin",
+      "source": "./dist/claude-code/clonamic-create-plugin",
+      "version": "0.1.0"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "host": "grok-build",
+  "display_name": "Grok Build",
+  "checked": "grok 1.0.106, 2026-12-31",
+  "manifest": {
+    "path": ".grok-plugin/plugin.json",
+    "fields": ["name", "version", "description", "author", "license", "keywords"]
+  },
+  "tools": {
+    "subagent": "spawn_subagent",
+    "question-card": "ask_user_question",
+    "todo-list": ["todo_write"]
+  },
+  "detect": {
+    "command": "grok"
+  },
+  "validate": ["grok", "plugin", "validate"],
+  "skill": {
+    "user-only": {
+      "frontmatter": {"disable-model-invocation": true}
+    }
+  },
+  "install": {
+    "method": "grok-folder"
+  }
+}

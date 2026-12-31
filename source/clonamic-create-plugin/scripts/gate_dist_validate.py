@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Gate: validate built dist/<host>/<plugin>/ bundles, marketplaces, and installed host CLI validators.
+
+Exit codes:
+  0: pass
+  1: validation findings
+  2: usage or repository error
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+if sys.version_info < (3, 12):
+    sys.exit("gate_dist_validate.py requires Python 3.12+.")
+
+sys.dont_write_bytecode = True
+
+from lib.report import Finding, build_report, emit_report, find_plugin_sources, plugin_root_from, rel_path
+
+
+def _run_cmd(cmd: list[str], cwd: Path) -> tuple[int, str]:
+    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False, timeout=30)
+    combined = (proc.stdout + "\n" + proc.stderr).strip()
+    return proc.returncode, combined
+
+
+def run(repo: Path, *, dist_override: Path | None = None, skip_cli: bool = False) -> tuple[list[Finding], dict[str, Any], bool]:
+    if not repo.is_dir():
+        return (
+            [
+                Finding(
+                    code="REPO_NOT_FOUND",
+                    severity="error",
+                    file=str(repo),
+                    line=0,
+                    message=f"Target repository does not exist: {repo}",
+                    fix="Pass a valid plugin repository path via --repo.",
+                )
+            ],
+            {},
+            True,
+        )
+
+    findings: list[Finding] = []
+    version_file = repo / "VERSION"
+    if not version_file.is_file():
+        findings.append(
+            Finding(
+                code="VERSION_MISSING",
+                severity="error",
+                file="VERSION",
+                line=0,
+                message="VERSION file is missing.",
+                fix="Create VERSION at repository root.",
+            )
+        )
+        return findings, {}, False
+    version = version_file.read_text(encoding="utf-8").strip()
+
+    sources = find_plugin_sources(repo)
+    hosts_dir = repo / "hosts"
+    if not sources or not hosts_dir.is_dir():
+        findings.append(
+            Finding(
+                code="MISSING_CORE_INPUTS",
+                severity="error",
+                file="source",
+                line=0,
+                message="Both source/<plugin>/plugin.json and hosts/*.json are required.",
+                fix="Ensure source/ and hosts/ exist and run build_wrappers.py.",
+            )
+        )
+        return findings, {}, False
+
+    hosts = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(hosts_dir.glob("*.json"))]
+    dist_root = dist_override.resolve() if dist_override else repo / "dist"
+    ran_validators: list[str] = []
+    skipped_validators: list[str] = []
+    bundles_checked = 0
+
+    for host in hosts:
+        host_id = host["host"]
+        for src in sources:
+            plugin_name = src.name
+            bundle = dist_root / host_id / plugin_name
+            bundles_checked += 1
+            if not bundle.is_dir():
+                findings.append(
+                    Finding(
+                        code="DIST_BUNDLE_MISSING",
+                        severity="error",
+                        file=rel_path(bundle, repo),
+                        line=0,
+                        message=f"Built bundle missing for host '{host_id}' and plugin '{plugin_name}'.",
+                        fix="Run build_wrappers.py to generate dist/.",
+                    )
+                )
+                continue
+
+            manifest_file = bundle / host["manifest"]["path"]
+            if not manifest_file.is_file():
+                findings.append(
+                    Finding(
+                        code="DIST_MANIFEST_MISSING",
+                        severity="error",
+                        file=rel_path(manifest_file, repo),
+                        line=0,
+                        message=f"Manifest missing at {host['manifest']['path']}.",
+                        fix="Regenerate dist/ with build_wrappers.py.",
+                    )
+                )
+            else:
+                try:
+                    mdata = json.loads(manifest_file.read_text(encoding="utf-8"))
+                except json.JSONDecodeError as exc:
+                    findings.append(
+                        Finding(
+                            code="DIST_MANIFEST_INVALID_JSON",
+                            severity="error",
+                            file=rel_path(manifest_file, repo),
+                            line=exc.lineno,
+                            message=f"Invalid manifest JSON: {exc.msg}",
+                            fix="Regenerate dist/ with build_wrappers.py.",
+                        )
+                    )
+                else:
+                    if mdata.get("name") != plugin_name:
+                        findings.append(
+                            Finding(
+                                code="DIST_NAME_MISMATCH",
+                                severity="error",
+                                file=rel_path(manifest_file, repo),
+                                line=1,
+                                message=f"Manifest name {mdata.get('name')!r} != {plugin_name!r}.",
+                                fix="Regenerate dist/ with build_wrappers.py.",
+                            )
+                        )
+                    if mdata.get("version") != version:
+                        findings.append(
+                            Finding(
+                                code="VERSION_MISMATCH",
+                                severity="error",
+                                file=rel_path(manifest_file, repo),
+                                line=1,
+                                message=f"Manifest version {mdata.get('version')!r} != VERSION '{version}'.",
+                                fix="Run build_wrappers.py so all manifests match VERSION.",
+                            )
+                        )
+
+            if host_id == "codex" and (bundle / "plugin.json").exists():
+                findings.append(
+                    Finding(
+                        code="CODEX_ROOT_MANIFEST_CONFLICT",
+                        severity="error",
+                        file=rel_path(bundle / "plugin.json", repo),
+                        line=0,
+                        message="Codex bundle must not contain root plugin.json (conflicts with hook loader).",
+                        fix="Keep manifest only at .codex-plugin/plugin.json.",
+                    )
+                )
+
+            if (repo / "LICENSE").is_file() and not (bundle / "LICENSE").is_file():
+                findings.append(
+                    Finding(
+                        code="DIST_LICENSE_MISSING",
+                        severity="error",
+                        file=rel_path(bundle / "LICENSE", repo),
+                        line=0,
+                        message="Bundle is missing LICENSE copy.",
+                        fix="Run build_wrappers.py to copy root LICENSE into every bundle.",
+                    )
+                )
+
+            for dest_rel in host.get("extra", {}):
+                extra_file = bundle / dest_rel
+                if not extra_file.is_file():
+                    findings.append(
+                        Finding(
+                            code="DIST_EXTRA_MISSING",
+                            severity="error",
+                            file=rel_path(extra_file, repo),
+                            line=0,
+                            message=f"Expected extra host file '{dest_rel}' is missing in bundle.",
+                            fix="Run build_wrappers.py to copy extra host assets.",
+                        )
+                    )
+                elif extra_file.suffix in (".js", ".mjs") and not skip_cli:
+                    if shutil.which("node"):
+                        rc, out = _run_cmd(["node", "--check", str(extra_file)], cwd=repo)
+                        ran_validators.append(f"node --check ({host_id}:{dest_rel})")
+                        if rc != 0:
+                            findings.append(
+                                Finding(
+                                    code="JS_SYNTAX_ERROR",
+                                    severity="error",
+                                    file=rel_path(extra_file, repo),
+                                    line=1,
+                                    message=f"node --check failed: {out[:240]}",
+                                    fix=f"Fix JavaScript syntax in hosts/{host['extra'][dest_rel]} and rebuild.",
+                                )
+                            )
+                    else:
+                        skipped_validators.append(f"node --check ({host_id}:{dest_rel})")
+
+            validate_cmd = host.get("validate")
+            if validate_cmd and not skip_cli:
+                exe = validate_cmd[0]
+                if shutil.which(exe):
+                    full_cmd = [*validate_cmd, str(bundle)]
+                    rc, out = _run_cmd(full_cmd, cwd=repo)
+                    ran_validators.append(f"{' '.join(validate_cmd)} ({plugin_name})")
+                    if rc != 0:
+                        findings.append(
+                            Finding(
+                                code="HOST_CLI_VALIDATE_FAILED",
+                                severity="error",
+                                file=rel_path(bundle, repo),
+                                line=0,
+                                message=f"Validator '{' '.join(validate_cmd)}' exited {rc}: {out[:300]}",
+                                fix=f"Resolve the host validator errors for {host_id} and rebuild.",
+                            )
+                        )
+                else:
+                    skipped_validators.append(f"{' '.join(validate_cmd)} (CLI not installed)")
+
+        if "marketplace" in host and dist_override is None:
+            mkt_rel = host["marketplace"]["path"]
+            mkt_file = repo / mkt_rel
+            if not mkt_file.is_file():
+                findings.append(
+                    Finding(
+                        code="MARKETPLACE_MISSING",
+                        severity="error",
+                        file=mkt_rel,
+                        line=0,
+                        message=f"Declared marketplace file '{mkt_rel}' is missing.",
+                        fix="Run build_wrappers.py to generate marketplace files.",
+                    )
+                )
+            else:
+                try:
+                    mkt_data = json.loads(mkt_file.read_text(encoding="utf-8"))
+                except json.JSONDecodeError as exc:
+                    findings.append(
+                        Finding(
+                            code="MARKETPLACE_INVALID_JSON",
+                            severity="error",
+                            file=mkt_rel,
+                            line=exc.lineno,
+                            message=f"Invalid JSON in marketplace file: {exc.msg}",
+                            fix="Regenerate marketplace manifests with build_wrappers.py.",
+                        )
+                    )
+                else:
+                    for entry in mkt_data.get("plugins", []):
+                        src_val = entry.get("source")
+                        src_rel = src_val.get("path") if isinstance(src_val, dict) else src_val
+                        if not isinstance(src_rel, str) or not (repo / src_rel).is_dir():
+                            findings.append(
+                                Finding(
+                                    code="MARKETPLACE_BROKEN_SOURCE",
+                                    severity="error",
+                                    file=mkt_rel,
+                                    line=1,
+                                    message=f"Marketplace source '{src_rel}' does not point to a built directory.",
+                                    fix="Run build_wrappers.py to synchronize marketplace paths with dist/.",
+                                )
+                            )
+                        if "version" in entry and entry["version"] != version:
+                            findings.append(
+                                Finding(
+                                    code="MARKETPLACE_VERSION_MISMATCH",
+                                    severity="error",
+                                    file=mkt_rel,
+                                    line=1,
+                                    message=f"Marketplace entry version {entry['version']!r} != VERSION '{version}'.",
+                                    fix="Run build_wrappers.py to synchronize marketplace versions.",
+                                )
+                            )
+
+    metrics = {
+        "version": version,
+        "hosts": len(hosts),
+        "bundles_checked": bundles_checked,
+        "ran_validators": ran_validators,
+        "skipped_validators": skipped_validators,
+    }
+    return findings, metrics, False
+
+
+def main(argv: list[str] | None = None) -> int:
+    started = time.perf_counter()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", type=Path, default=Path.cwd(), help="Target plugin repository root")
+    parser.add_argument("--dist", type=Path, default=None, help="Optional dist directory override")
+    parser.add_argument("--skip-cli", action="store_true", help="Skip external host CLI validators")
+    parser.add_argument("--json", action="store_true", help="Emit JSON conforming to gate-report.schema.json")
+    args = parser.parse_args(argv)
+
+    findings, metrics, err = run(args.repo, dist_override=args.dist, skip_cli=args.skip_cli)
+    report = build_report("gate_dist_validate", args.repo, findings, metrics, started, error_mode=err)
+    schema = plugin_root_from(__file__) / "schemas" / "gate-report.schema.json"
+    return emit_report(report, as_json=args.json, schema_path=schema)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

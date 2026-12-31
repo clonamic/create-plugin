@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Plugin Behavior Eval Case",
+  "type": "object",
+  "required": ["id", "category", "prompt", "expected_playbook", "checks", "sample_pass", "sample_fail"],
+  "additionalProperties": false,
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z0-9._-]+$" },
+    "category": { "type": "string", "enum": ["routing", "gate-compliance", "rollback", "output-format"] },
+    "prompt": { "type": "string", "minLength": 5 },
+    "expected_playbook": { "type": "string", "pattern": "^playbooks/[a-z0-9-]+\\.md$" },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["kind", "pattern", "description"],
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["contains_regex", "not_contains_regex", "opened_file", "ran_command"]
+          },
+          "pattern": { "type": "string", "minLength": 1 },
+          "description": { "type": "string", "minLength": 3 }
+        }
+      }
+    },
+    "sample_pass": {
+      "type": "object",
+      "required": ["opened_files", "commands", "final_text"],
+      "additionalProperties": false,
+      "properties": {
+        "opened_files": { "type": "array", "items": { "type": "string" } },
+        "commands": { "type": "array", "items": { "type": "string" } },
+        "final_text": { "type": "string" }
+      }
+    },
+    "sample_fail": {
+      "type": "object",
+      "required": ["opened_files", "commands", "final_text"],
+      "additionalProperties": false,
+      "properties": {
+        "opened_files": { "type": "array", "items": { "type": "string" } },
+        "commands": { "type": "array", "items": { "type": "string" } },
+        "final_text": { "type": "string" }
+      }
+    }
+  }
+}

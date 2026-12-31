@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RSI Quantitative Baseline Snapshot",
+  "type": "object",
+  "required": [
+    "version",
+    "router_bytes",
+    "router_lines",
+    "avg_playbook_lines",
+    "gate_findings",
+    "tests_run",
+    "tests_passed",
+    "tests_skipped",
+    "gate_total_ms",
+    "health_score"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+    "router_bytes": { "type": "integer", "minimum": 0 },
+    "router_lines": { "type": "integer", "minimum": 0 },
+    "avg_playbook_lines": { "type": "number", "minimum": 0 },
+    "gate_findings": { "type": "integer", "minimum": 0 },
+    "tests_run": { "type": "integer", "minimum": 0 },
+    "tests_passed": { "type": "integer", "minimum": 0 },
+    "tests_skipped": { "type": "integer", "minimum": 0 },
+    "gate_total_ms": { "type": "number", "minimum": 0 },
+    "health_score": { "type": "integer", "minimum": 0, "maximum": 100 }
+  }
+}

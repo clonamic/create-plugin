@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""Gate: check plugin metadata, frontmatter, length/byte budgets, failure paths, and host/model/tool leakage.
+
+Exit codes:
+  0: pass
+  1: hygiene findings
+  2: usage or repository error
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+if sys.version_info < (3, 12):
+    sys.exit("gate_core_hygiene.py requires Python 3.12+.")
+
+sys.dont_write_bytecode = True
+
+from lib.md_refs import parse_frontmatter, prose_lines_without_fences
+from lib.report import Finding, build_report, emit_report, find_plugin_sources, plugin_root_from, rel_path
+
+NAME_RE = re.compile(r"^[a-z0-9-]+$")
+RESERVED_PREFIXES = ("claude-", "anthropic-", "cc-plugin-")
+ROUTER_STEP_RE = re.compile(r"^\s*#{2,3}\s+S\d+\b")
+
+DEFAULT_FORBIDDEN_HOSTS = (
+    "claude-code",
+    "claude code",
+    "codex",
+    "grok-build",
+    "grok build",
+    "opencode",
+    "antigravity",
+    "cursor-agent",
+    "cursor",
+    "agy",
+)
+DEFAULT_FORBIDDEN_MODELS = (
+    "opus",
+    "sonnet",
+    "haiku",
+    "fable",
+    "gpt-5",
+    "gpt-6",
+    "gemini-4",
+    "gemini-helium",
+    "gemini-neon",
+    "gemini-carbon",
+    "grok-4",
+)
+DEFAULT_FORBIDDEN_TOOLS = (
+    "AskUserQuestion",
+    "request_user_input",
+    "ask_question",
+    "ask_user_question",
+    "spawn_agent",
+    "invoke_subagent",
+    "spawn_subagent",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskGet",
+    "update_plan",
+    "update_steps",
+    "todowrite",
+    "todo_write",
+)
+AMBIGUOUS_LOWERCASE_TOOLS = frozenset({"agent", "question", "subagent"})
+
+BUDGETS = {
+    "router_max_bytes": 4096,
+    "router_max_lines": 80,
+    "playbook_max_lines": 260,
+    "module_max_lines": 200,
+    "principle_max_lines": 120,
+    "description_max_chars": 1024,
+}
+
+
+def _collect_forbidden(repo: Path) -> tuple[list[re.Pattern[str]], list[re.Pattern[str]], list[re.Pattern[str]]]:
+    hosts = set(DEFAULT_FORBIDDEN_HOSTS)
+    tools = set(DEFAULT_FORBIDDEN_TOOLS)
+    hosts_dir = repo / "hosts"
+    if hosts_dir.is_dir():
+        for host_file in sorted(hosts_dir.glob("*.json")):
+            try:
+                data = json.loads(host_file.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                continue
+            if isinstance(data.get("host"), str) and data["host"]:
+                hosts.add(data["host"])
+            tool_map = data.get("tools", {})
+            if isinstance(tool_map, dict):
+                for val in tool_map.values():
+                    items = val if isinstance(val, list) else [val]
+                    for item in items:
+                        if isinstance(item, str) and item.lower() not in AMBIGUOUS_LOWERCASE_TOOLS:
+                            tools.add(item)
+
+    host_rx = [re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(term)}(?![A-Za-z0-9_-])", re.I) for term in sorted(hosts)]
+    model_rx = [re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(term)}(?![A-Za-z0-9_-])", re.I) for term in DEFAULT_FORBIDDEN_MODELS]
+    tool_rx = [re.compile(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])") for term in sorted(tools)]
+    return host_rx, model_rx, tool_rx
+
+
+def _scan_leakage(
+    md_file: Path,
+    repo: Path,
+    host_rx: list[re.Pattern[str]],
+    model_rx: list[re.Pattern[str]],
+    tool_rx: list[re.Pattern[str]],
+    findings: list[Finding],
+) -> None:
+    raw = md_file.read_text(encoding="utf-8")
+    rel = rel_path(md_file, repo)
+    for lineno, line in prose_lines_without_fences(raw):
+        for rx in host_rx:
+            m = rx.search(line)
+            if m:
+                findings.append(
+                    Finding(
+                        code="HOST_LEAK",
+                        severity="error",
+                        file=rel,
+                        line=lineno,
+                        message=f"Host-specific identifier '{m.group(0)}' found in host-agnostic core.",
+                        fix="Replace with neutral wording (e.g., 'configured hosts in hosts/*.json' or 'the host environment').",
+                    )
+                )
+        for rx in model_rx:
+            m = rx.search(line)
+            if m:
+                findings.append(
+                    Finding(
+                        code="MODEL_LEAK",
+                        severity="error",
+                        file=rel,
+                        line=lineno,
+                        message=f"Vendor model identifier '{m.group(0)}' found in host-agnostic core.",
+                        fix="Refer to model capability roles instead of hardcoded vendor model names.",
+                    )
+                )
+        for rx in tool_rx:
+            m = rx.search(line)
+            if m:
+                findings.append(
+                    Finding(
+                        code="TOOL_LEAK",
+                        severity="error",
+                        file=rel,
+                        line=lineno,
+                        message=f"Host-specific tool name '{m.group(0)}' found in host-agnostic core.",
+                        fix="Use neutral tool names (subagent, question card, todo list) and keep tool IDs in hosts/*.json.",
+                    )
+                )
+
+
+def _check_plugin(
+    plugin_dir: Path,
+    repo: Path,
+    host_rx: list[re.Pattern[str]],
+    model_rx: list[re.Pattern[str]],
+    tool_rx: list[re.Pattern[str]],
+    findings: list[Finding],
+) -> dict[str, int]:
+    metrics = {"markdown_files": 0, "router_bytes": 0, "router_lines": 0}
+    meta_file = plugin_dir / "plugin.json"
+    rel_meta = rel_path(meta_file, repo)
+
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        findings.append(
+            Finding(
+                code="INVALID_PLUGIN_JSON",
+                severity="error",
+                file=rel_meta,
+                line=exc.lineno,
+                message=f"Invalid JSON in plugin.json: {exc.msg}",
+                fix="Fix the JSON syntax in plugin.json.",
+            )
+        )
+        return metrics
+
+    name = meta.get("name")
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        findings.append(
+            Finding(
+                code="INVALID_PLUGIN_NAME",
+                severity="error",
+                file=rel_meta,
+                line=1,
+                message=f"Plugin name {name!r} must match ^[a-z0-9-]+$.",
+                fix="Rename plugin using lowercase ASCII letters, digits, and hyphens only.",
+            )
+        )
+    elif name.startswith(RESERVED_PREFIXES):
+        findings.append(
+            Finding(
+                code="RESERVED_PLUGIN_NAME",
+                severity="error",
+                file=rel_meta,
+                line=1,
+                message=f"Plugin name {name!r} uses a reserved host prefix.",
+                fix="Choose a plugin name without reserved prefixes.",
+            )
+        )
+    elif name != plugin_dir.name:
+        findings.append(
+            Finding(
+                code="PLUGIN_DIR_MISMATCH",
+                severity="error",
+                file=rel_meta,
+                line=1,
+                message=f"plugin.json name {name!r} does not match directory name {plugin_dir.name!r}.",
+                fix="Align source/<dir> name with plugin.json 'name'.",
+            )
+        )
+
+    if "version" in meta:
+        findings.append(
+            Finding(
+                code="HARDCODED_VERSION",
+                severity="error",
+                file=rel_meta,
+                line=1,
+                message="source/<plugin>/plugin.json must not hardcode 'version'; VERSION at repo root is the single source.",
+                fix="Remove 'version' from source/<plugin>/plugin.json so build_wrappers.py injects VERSION.",
+            )
+        )
+
+    if not isinstance(meta.get("description"), str) or not meta["description"].strip():
+        findings.append(
+            Finding(
+                code="MISSING_DESCRIPTION",
+                severity="error",
+                file=rel_meta,
+                line=1,
+                message="plugin.json requires a non-empty 'description'.",
+                fix="Add a concise description to plugin.json.",
+            )
+        )
+
+    skills_dir = plugin_dir / "skills"
+    if skills_dir.is_dir():
+        for skill_md in sorted(skills_dir.glob("*/SKILL.md")):
+            metrics["markdown_files"] += 1
+            raw = skill_md.read_text(encoding="utf-8")
+            fm = parse_frontmatter(raw)
+            rel = rel_path(skill_md, repo)
+            if not fm.has_frontmatter or fm.error:
+                findings.append(
+                    Finding(
+                        code="INVALID_FRONTMATTER",
+                        severity="error",
+                        file=rel,
+                        line=1,
+                        message=fm.error or "SKILL.md is missing YAML frontmatter.",
+                        fix="Add `---` YAML frontmatter with `name` and `description`.",
+                    )
+                )
+            else:
+                if fm.meta.get("name") != skill_md.parent.name:
+                    findings.append(
+                        Finding(
+                            code="SKILL_NAME_MISMATCH",
+                            severity="error",
+                            file=rel,
+                            line=2,
+                            message=f"Skill frontmatter name {fm.meta.get('name')!r} != directory {skill_md.parent.name!r}.",
+                            fix="Set frontmatter `name` to match the skill directory name.",
+                        )
+                    )
+                desc = fm.meta.get("description", "")
+                if not desc:
+                    findings.append(
+                        Finding(
+                            code="SKILL_MISSING_DESC",
+                            severity="error",
+                            file=rel,
+                            line=2,
+                            message="SKILL.md frontmatter is missing `description`.",
+                            fix="Add a trigger-oriented description (<= 1024 chars).",
+                        )
+                    )
+                elif len(desc) > BUDGETS["description_max_chars"]:
+                    findings.append(
+                        Finding(
+                            code="SKILL_DESC_TOO_LONG",
+                            severity="error",
+                            file=rel,
+                            line=2,
+                            message=f"SKILL.md description is {len(desc)} chars (limit {BUDGETS['description_max_chars']}).",
+                            fix="Shorten description to <= 1024 characters.",
+                        )
+                    )
+
+            is_router = skill_md.parent.name == plugin_dir.name
+            if is_router:
+                size_bytes = len(raw.encode("utf-8"))
+                num_lines = len(raw.replace("\r\n", "\n").splitlines())
+                metrics["router_bytes"] = size_bytes
+                metrics["router_lines"] = num_lines
+                if size_bytes > BUDGETS["router_max_bytes"] or num_lines > BUDGETS["router_max_lines"]:
+                    findings.append(
+                        Finding(
+                            code="ROUTER_BUDGET_EXCEEDED",
+                            severity="error",
+                            file=rel,
+                            line=1,
+                            message=f"Router SKILL.md exceeds budget ({size_bytes}B/{num_lines}L > {BUDGETS['router_max_bytes']}B/{BUDGETS['router_max_lines']}L).",
+                            fix="Keep only the routing table and classification rules in the router; move procedures to playbooks.",
+                        )
+                    )
+                for lineno, line in prose_lines_without_fences(raw):
+                    if ROUTER_STEP_RE.match(line):
+                        findings.append(
+                            Finding(
+                                code="ROUTER_HAS_PROCEDURE",
+                                severity="error",
+                                file=rel,
+                                line=lineno,
+                                message="Router SKILL.md appears to contain procedural step headings (S1, S2...).",
+                                fix="Move multi-step procedures out of the router into playbooks/*.md.",
+                            )
+                        )
+            _scan_leakage(skill_md, repo, host_rx, model_rx, tool_rx, findings)
+
+    folder_rules = (
+        ("playbooks", "playbook", BUDGETS["playbook_max_lines"]),
+        ("modules", "module", BUDGETS["module_max_lines"]),
+        ("principles", "principle", BUDGETS["principle_max_lines"]),
+    )
+    for folder, expected_kind, max_lines in folder_rules:
+        folder_path = plugin_dir / folder
+        if not folder_path.is_dir():
+            continue
+        for md_file in sorted(folder_path.glob("*.md")):
+            metrics["markdown_files"] += 1
+            raw = md_file.read_text(encoding="utf-8")
+            fm = parse_frontmatter(raw)
+            rel = rel_path(md_file, repo)
+            if not fm.has_frontmatter or fm.error:
+                findings.append(
+                    Finding(
+                        code="INVALID_FRONTMATTER",
+                        severity="error",
+                        file=rel,
+                        line=1,
+                        message=fm.error or f"{expected_kind} document is missing YAML frontmatter.",
+                        fix=f"Add frontmatter with `name`, `kind: {expected_kind}`, and `when`.",
+                    )
+                )
+            else:
+                for key in ("name", "kind", "when"):
+                    if not fm.meta.get(key):
+                        findings.append(
+                            Finding(
+                                code="MISSING_FRONTMATTER_KEY",
+                                severity="error",
+                                file=rel,
+                                line=2,
+                                message=f"Missing required frontmatter key '{key}'.",
+                                fix=f"Add `{key}: ...` to the YAML frontmatter.",
+                            )
+                        )
+                if fm.meta.get("kind") and fm.meta.get("kind") != expected_kind:
+                    findings.append(
+                        Finding(
+                            code="FRONTMATTER_KIND_MISMATCH",
+                            severity="error",
+                            file=rel,
+                            line=2,
+                            message=f"Frontmatter kind '{fm.meta.get('kind')}' does not match '{expected_kind}'.",
+                            fix=f"Set `kind: {expected_kind}` in frontmatter.",
+                        )
+                    )
+
+            num_lines = len(raw.replace("\r\n", "\n").splitlines())
+            if num_lines > max_lines:
+                findings.append(
+                    Finding(
+                        code="DOC_BUDGET_EXCEEDED",
+                        severity="error",
+                        file=rel,
+                        line=1,
+                        message=f"{expected_kind} length {num_lines} lines exceeds budget ({max_lines}).",
+                        fix="Split repeated logic into modules/*.md or trim redundant prose.",
+                    )
+                )
+
+            if expected_kind == "playbook":
+                if "On failure" not in raw and "실패" not in raw:
+                    findings.append(
+                        Finding(
+                            code="MISSING_FAILURE_PATH",
+                            severity="error",
+                            file=rel,
+                            line=1,
+                            message="Playbook does not declare an explicit failure/rollback path (`On failure`).",
+                            fix="Add an `On failure` rollback rule to every step.",
+                        )
+                    )
+                if "Pass condition" not in raw and "통과 조건" not in raw:
+                    findings.append(
+                        Finding(
+                            code="MISSING_PASS_CONDITION",
+                            severity="error",
+                            file=rel,
+                            line=1,
+                            message="Playbook does not declare explicit step pass conditions.",
+                            fix="Add a `Pass condition` line to every step.",
+                        )
+                    )
+
+            _scan_leakage(md_file, repo, host_rx, model_rx, tool_rx, findings)
+
+    return metrics
+
+
+def run(repo: Path) -> tuple[list[Finding], dict[str, object], bool]:
+    if not repo.is_dir():
+        return (
+            [
+                Finding(
+                    code="REPO_NOT_FOUND",
+                    severity="error",
+                    file=str(repo),
+                    line=0,
+                    message=f"Target repository does not exist: {repo}",
+                    fix="Pass a valid plugin repository path via --repo.",
+                )
+            ],
+            {},
+            True,
+        )
+
+    sources = find_plugin_sources(repo)
+    if not sources:
+        return (
+            [
+                Finding(
+                    code="NO_PLUGIN_SOURCE",
+                    severity="error",
+                    file="source",
+                    line=0,
+                    message="No source/<plugin>/plugin.json found in repository.",
+                    fix="Create source/<plugin>/plugin.json.",
+                )
+            ],
+            {"plugins": 0},
+            False,
+        )
+
+    host_rx, model_rx, tool_rx = _collect_forbidden(repo)
+    findings: list[Finding] = []
+    totals = {"plugins": len(sources), "markdown_files": 0, "router_bytes": 0, "router_lines": 0}
+    for plugin_dir in sources:
+        sub = _check_plugin(plugin_dir, repo, host_rx, model_rx, tool_rx, findings)
+        totals["markdown_files"] += sub["markdown_files"]
+        totals["router_bytes"] = max(totals["router_bytes"], sub["router_bytes"])
+        totals["router_lines"] = max(totals["router_lines"], sub["router_lines"])
+    return findings, totals, False
+
+
+def main(argv: list[str] | None = None) -> int:
+    started = time.perf_counter()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", type=Path, default=Path.cwd(), help="Target plugin repository root")
+    parser.add_argument("--json", action="store_true", help="Emit JSON conforming to gate-report.schema.json")
+    args = parser.parse_args(argv)
+
+    findings, metrics, err = run(args.repo)
+    report = build_report("gate_core_hygiene", args.repo, findings, metrics, started, error_mode=err)
+    schema = plugin_root_from(__file__) / "schemas" / "gate-report.schema.json"
+    return emit_report(report, as_json=args.json, schema_path=schema)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

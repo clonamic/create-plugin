@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Clonamic Gate Report",
+  "type": "object",
+  "required": ["gate", "status", "exit_code", "target", "duration_ms", "metrics", "findings"],
+  "additionalProperties": false,
+  "properties": {
+    "gate": { "type": "string", "minLength": 1 },
+    "status": { "type": "string", "enum": ["pass", "fail", "error"] },
+    "exit_code": { "type": "integer", "enum": [0, 1, 2] },
+    "target": { "type": "string", "minLength": 1 },
+    "duration_ms": { "type": "number", "minimum": 0 },
+    "metrics": {
+      "type": "object"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["code", "severity", "file", "line", "message", "fix"],
+        "additionalProperties": false,
+        "properties": {
+          "code": { "type": "string", "minLength": 1 },
+          "severity": { "type": "string", "enum": ["error", "warning", "info"] },
+          "file": { "type": "string" },
+          "line": { "type": "integer", "minimum": 0 },
+          "message": { "type": "string", "minLength": 1 },
+          "fix": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

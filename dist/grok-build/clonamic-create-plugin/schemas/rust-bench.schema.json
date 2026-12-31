@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Rust Upgrade Benchmark Report",
+  "type": "object",
+  "required": ["command", "runs", "p50_ms", "p95_ms", "min_ms", "max_ms", "threshold_ms", "exceeds_threshold", "recommendation"],
+  "additionalProperties": false,
+  "properties": {
+    "command": { "type": "string", "minLength": 1 },
+    "runs": { "type": "integer", "minimum": 1 },
+    "p50_ms": { "type": "number", "minimum": 0 },
+    "p95_ms": { "type": "number", "minimum": 0 },
+    "min_ms": { "type": "number", "minimum": 0 },
+    "max_ms": { "type": "number", "minimum": 0 },
+    "threshold_ms": { "type": "number", "minimum": 0 },
+    "exceeds_threshold": { "type": "boolean" },
+    "recommendation": { "type": "string", "enum": ["keep-python", "upgrade-rust"] },
+    "rust_comparison": {
+      "type": "object",
+      "required": ["rust_p50_ms", "rust_p95_ms", "speedup_ratio", "output_parity", "exit_code_parity"],
+      "additionalProperties": false,
+      "properties": {
+        "rust_p50_ms": { "type": "number", "minimum": 0 },
+        "rust_p95_ms": { "type": "number", "minimum": 0 },
+        "speedup_ratio": { "type": "number", "minimum": 0 },
+        "output_parity": { "type": "boolean" },
+        "exit_code_parity": { "type": "boolean" }
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "clonamic-create-plugin",
+  "description": "Design, build, audit, verify, install, evaluate, optimize, and release service-grade agent plugins using a router, playbooks, reusable modules, principles, deterministic gate scripts, JSON schemas, and multi-host wrapper builds.",
+  "author": {
+    "name": "Clonamic"
+  },
+  "license": "MIT",
+  "keywords": [
+    "plugin-authoring",
+    "workflow",
+    "deterministic-gates",
+    "multi-host",
+    "self-improvement"
+  ]
+}

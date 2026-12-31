@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""Benchmark Python gates, scaffold zero-dependency Rust gates, and verify golden output parity.
+
+Modes:
+  --measure  --cmd "..." [--runs 10] [--threshold-ms 150] [--fail-if-below]
+  --scaffold --name <gate> --out <dir>
+  --verify   --python-cmd "..." --rust-cmd "..." [--runs 10]
+
+Exit codes:
+  0: pass
+  1: parity mismatch, threshold gate failure, or build check failure
+  2: usage or execution error
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+if sys.version_info < (3, 12):
+    sys.exit("bench_rustify.py requires Python 3.12+.")
+
+sys.dont_write_bytecode = True
+
+from lib.report import Finding, build_report, emit_report, plugin_root_from
+from lib.schema_check import load_schema, validate_data
+
+VOLATILE_KEYS = frozenset({"duration_ms"})
+
+CARGO_TOML = """[package]
+name = "{crate_name}"
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+"""
+
+RUST_MAIN_RS = r'''use std::env;
+use std::path::Path;
+use std::process;
+use std::time::Instant;
+
+fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn main() {
+    let started = Instant::now();
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut target = String::from(".");
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo" if i + 1 < args.len() => {
+                target = args[i + 1].clone();
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let resolved = Path::new(&target)
+        .canonicalize()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| target.clone());
+    let exists = Path::new(&target).is_dir();
+    let elapsed_ms = (started.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
+
+    let (status, exit_code, findings) = if exists {
+        ("pass", 0, String::from("[]"))
+    } else {
+        (
+            "error",
+            2,
+            format!(
+                "[{{\"code\":\"REPO_NOT_FOUND\",\"severity\":\"error\",\"file\":\"{}\",\"line\":0,\"message\":\"Target repository does not exist: {}\",\"fix\":\"Pass a valid directory via --repo.\"}}]",
+                escape_json(&target),
+                escape_json(&target)
+            ),
+        )
+    };
+
+    if as_json {
+        println!(
+            "{{\"gate\":\"{gate_name}\",\"status\":\"{}\",\"exit_code\":{},\"target\":\"{}\",\"duration_ms\":{:.2},\"metrics\":{{\"engine\":\"rust\"}},\"findings\":{}}}",
+            status,
+            exit_code,
+            escape_json(&resolved),
+            elapsed_ms,
+            findings
+        );
+    } else {
+        println!("[{gate_name}] {} (exit={}, {:.2}ms)", status.to_uppercase(), exit_code, elapsed_ms);
+    }
+    process::exit(exit_code);
+}
+'''
+
+DISPATCHER_PY = '''#!/usr/bin/env python3
+"""Dual dispatcher for {gate_name}: runs native Rust binary if present, else falls back to Python."""
+
+from __future__ import annotations
+
+import os
+import platform
+import subprocess
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+
+def _platform_tag() -> str:
+    sys_name = platform.system().lower()
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        machine = "x86_64"
+    elif machine in ("arm64", "aarch64"):
+        machine = "arm64"
+    return f"{{sys_name}}-{{machine}}"
+
+
+def main() -> int:
+    here = Path(__file__).resolve().parent
+    ext = ".exe" if platform.system().lower() == "windows" else ""
+    native = here.parent / "bin" / _platform_tag() / ("{crate_name}" + ext)
+    if native.is_file() and os.access(native, os.X_OK):
+        return subprocess.run([str(native), *sys.argv[1:]], check=False).returncode
+    fallback = here / "{gate_name}.py"
+    return subprocess.run([sys.executable, str(fallback), *sys.argv[1:]], check=False).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, math.ceil((pct / 100.0) * len(ordered)) - 1))
+    return round(ordered[idx], 2)
+
+
+def _time_command(cmd_str: str, runs: int) -> tuple[list[float], int, str, str]:
+    argv = shlex.split(cmd_str)
+    # 1 warmup run to stabilize filesystem/OS cache
+    warm = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=60)
+    samples: list[float] = []
+    last_rc = warm.returncode
+    last_out = warm.stdout
+    last_err = warm.stderr
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        proc = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=60)
+        samples.append((time.perf_counter() - t0) * 1000.0)
+        last_rc = proc.returncode
+        last_out = proc.stdout
+        last_err = proc.stderr
+    return samples, last_rc, last_out, last_err
+
+
+def _strip_volatile(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_volatile(v) for k, v in obj.items() if k not in VOLATILE_KEYS}
+    if isinstance(obj, list):
+        return [_strip_volatile(v) for v in obj]
+    return obj
+
+
+def _normalize_output(raw: str) -> Any:
+    text = raw.strip()
+    if text.startswith("{") or text.startswith("["):
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict) and isinstance(data.get("metrics"), dict):
+                data = dict(data)
+                data["metrics"] = {k: v for k, v in data["metrics"].items() if k != "engine"}
+            return _strip_volatile(data)
+        except json.JSONDecodeError:
+            pass
+    return text
+
+
+def run_measure(cmd_str: str, runs: int, threshold_ms: float, fail_if_below: bool) -> tuple[list[Finding], dict[str, Any], bool]:
+    try:
+        samples, rc, _, stderr = _time_command(cmd_str, runs)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return (
+            [
+                Finding(
+                    code="BENCH_EXEC_ERROR",
+                    severity="error",
+                    file=cmd_str,
+                    line=0,
+                    message=f"Failed to execute command: {exc}",
+                    fix="Verify the command string passed to --cmd.",
+                )
+            ],
+            {},
+            True,
+        )
+
+    p50 = _percentile(samples, 50)
+    p95 = _percentile(samples, 95)
+    exceeds = p95 > threshold_ms
+    bench = {
+        "command": cmd_str,
+        "runs": runs,
+        "p50_ms": p50,
+        "p95_ms": p95,
+        "min_ms": round(min(samples), 2),
+        "max_ms": round(max(samples), 2),
+        "threshold_ms": threshold_ms,
+        "exceeds_threshold": exceeds,
+        "recommendation": "upgrade-rust" if exceeds else "keep-python",
+    }
+
+    schema = load_schema(plugin_root_from(__file__) / "schemas" / "rust-bench.schema.json")
+    violations = validate_data(bench, schema)
+    findings: list[Finding] = []
+    for v in violations:
+        findings.append(
+            Finding(
+                code="BENCH_SCHEMA_VIOLATION",
+                severity="error",
+                file="schemas/rust-bench.schema.json",
+                line=1,
+                message=f"{v.path}: {v.message}",
+                fix="Fix benchmark output structure.",
+            )
+        )
+    if rc == 2:
+        findings.append(
+            Finding(
+                code="TARGET_COMMAND_ERROR",
+                severity="error",
+                file=cmd_str,
+                line=0,
+                message=f"Benchmarked command exited with error code 2: {stderr[:200]}",
+                fix="Fix target command invocation before measuring.",
+            )
+        )
+    if fail_if_below and not exceeds:
+        findings.append(
+            Finding(
+                code="BELOW_RUST_THRESHOLD",
+                severity="error",
+                file=cmd_str,
+                line=0,
+                message=f"Measured p95 {p95}ms <= threshold {threshold_ms}ms; Rust conversion is not justified.",
+                fix="Keep Python 3.12+ implementation per principles/measure-before-rust.md.",
+            )
+        )
+
+    return findings, bench, False
+
+
+def run_scaffold(name: str, out_dir: Path) -> tuple[list[Finding], dict[str, Any], bool]:
+    crate_name = name.replace("_", "-")
+    gate_name = name.replace("-", "_")
+    src_dir = out_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "Cargo.toml").write_text(CARGO_TOML.format(crate_name=crate_name), encoding="utf-8")
+    (src_dir / "main.rs").write_text(RUST_MAIN_RS.replace("{gate_name}", gate_name), encoding="utf-8")
+    dispatcher = out_dir / f"dispatch_{gate_name}.py"
+    dispatcher.write_text(
+        DISPATCHER_PY.format(gate_name=gate_name, crate_name=crate_name),
+        encoding="utf-8",
+    )
+    return (
+        [],
+        {
+            "crate_name": crate_name,
+            "out_dir": str(out_dir),
+            "files": ["Cargo.toml", "src/main.rs", dispatcher.name],
+        },
+        False,
+    )
+
+
+def run_verify(py_cmd: str, rust_cmd: str, runs: int) -> tuple[list[Finding], dict[str, Any], bool]:
+    try:
+        py_samples, py_rc, py_out, _ = _time_command(py_cmd, runs)
+        rs_samples, rs_rc, rs_out, _ = _time_command(rust_cmd, runs)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return (
+            [
+                Finding(
+                    code="VERIFY_EXEC_ERROR",
+                    severity="error",
+                    file=rust_cmd,
+                    line=0,
+                    message=f"Failed to execute verify commands: {exc}",
+                    fix="Confirm both --python-cmd and --rust-cmd are executable.",
+                )
+            ],
+            {},
+            True,
+        )
+
+    py_p50, py_p95 = _percentile(py_samples, 50), _percentile(py_samples, 95)
+    rs_p50, rs_p95 = _percentile(rs_samples, 50), _percentile(rs_samples, 95)
+    speedup = round(py_p95 / rs_p95, 2) if rs_p95 > 0 else 0.0
+    exit_parity = py_rc == rs_rc
+    output_parity = _normalize_output(py_out) == _normalize_output(rs_out)
+
+    findings: list[Finding] = []
+    if not exit_parity:
+        findings.append(
+            Finding(
+                code="EXIT_CODE_MISMATCH",
+                severity="error",
+                file=rust_cmd,
+                line=0,
+                message=f"Exit code mismatch: python={py_rc}, rust={rs_rc}.",
+                fix="Align Rust binary exit codes (0/1/2) with the Python reference gate.",
+            )
+        )
+    if not output_parity:
+        findings.append(
+            Finding(
+                code="PARITY_MISMATCH",
+                severity="error",
+                file=rust_cmd,
+                line=0,
+                message="Normalized JSON/stdout output differs between Python reference and Rust binary.",
+                fix="Match every non-volatile JSON field (`gate`, `status`, `exit_code`, `target`, `findings`).",
+            )
+        )
+
+    bench = {
+        "command": py_cmd,
+        "runs": runs,
+        "p50_ms": py_p50,
+        "p95_ms": py_p95,
+        "min_ms": round(min(py_samples), 2),
+        "max_ms": round(max(py_samples), 2),
+        "threshold_ms": 0.0,
+        "exceeds_threshold": True,
+        "recommendation": "upgrade-rust" if (exit_parity and output_parity and speedup >= 1.0) else "keep-python",
+        "rust_comparison": {
+            "rust_p50_ms": rs_p50,
+            "rust_p95_ms": rs_p95,
+            "speedup_ratio": speedup,
+            "output_parity": output_parity,
+            "exit_code_parity": exit_parity,
+        },
+    }
+    return findings, bench, False
+
+
+def main(argv: list[str] | None = None) -> int:
+    started = time.perf_counter()
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--measure", action="store_true")
+    mode.add_argument("--scaffold", action="store_true")
+    mode.add_argument("--verify", action="store_true")
+    parser.add_argument("--cmd", type=str, help="Command to measure")
+    parser.add_argument("--python-cmd", type=str, help="Python reference gate command")
+    parser.add_argument("--rust-cmd", type=str, help="Compiled Rust gate command")
+    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--threshold-ms", type=float, default=150.0)
+    parser.add_argument("--fail-if-below", action="store_true")
+    parser.add_argument("--name", type=str, help="Gate name for Rust crate scaffold")
+    parser.add_argument("--out", type=Path, help="Output directory for Rust crate scaffold")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.measure:
+        if not args.cmd:
+            parser.error("--measure requires --cmd")
+        findings, metrics, err = run_measure(args.cmd, args.runs, args.threshold_ms, args.fail_if_below)
+        target = Path(args.cmd.split()[0])
+    elif args.scaffold:
+        if not args.name or not args.out:
+            parser.error("--scaffold requires --name and --out")
+        findings, metrics, err = run_scaffold(args.name, args.out)
+        target = args.out
+    else:
+        if not args.python_cmd or not args.rust_cmd:
+            parser.error("--verify requires --python-cmd and --rust-cmd")
+        findings, metrics, err = run_verify(args.python_cmd, args.rust_cmd, args.runs)
+        target = Path(args.rust_cmd.split()[0])
+
+    report = build_report("bench_rustify", target, findings, metrics, started, error_mode=err)
+    schema = plugin_root_from(__file__) / "schemas" / "gate-report.schema.json"
+    return emit_report(report, as_json=args.json, schema_path=schema)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,31 @@
+{
+  "host": "claude-code",
+  "display_name": "Claude Code",
+  "checked": "Claude Code 2.1.x, 2026-12-31",
+  "manifest": {
+    "path": ".claude-plugin/plugin.json",
+    "fields": ["name", "version", "description", "author", "license", "keywords"]
+  },
+  "marketplace": {
+    "path": ".claude-plugin/marketplace.json",
+    "format": "claude"
+  },
+  "tools": {
+    "subagent": "Agent",
+    "question-card": "AskUserQuestion",
+    "todo-list": ["TaskCreate", "TaskUpdate", "TaskList", "TaskGet"]
+  },
+  "detect": {
+    "command": "claude"
+  },
+  "validate": ["claude", "plugin", "validate"],
+  "skill": {
+    "user-only": {
+      "frontmatter": {"disable-model-invocation": true}
+    }
+  },
+  "install": {
+    "method": "marketplace",
+    "marketplace_name": "clonamic-create-plugin"
+  }
+}

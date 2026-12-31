@@ -1,0 +1,26 @@
+{
+  "host": "agy",
+  "display_name": "Antigravity",
+  "checked": "agy 1.6.6, 2026-12-31",
+  "manifest": {
+    "path": ".antigravity-plugin/plugin.json",
+    "fields": ["name", "version", "description", "author"]
+  },
+  "tools": {
+    "subagent": "invoke_subagent",
+    "question-card": "ask_question",
+    "todo-list": ["update_steps"]
+  },
+  "detect": {
+    "command": "agy"
+  },
+  "validate": ["agy", "plugin", "validate", "--strict"],
+  "skill": {
+    "user-only": {
+      "frontmatter": {"disable-model-invocation": true}
+    }
+  },
+  "install": {
+    "method": "agy-folder"
+  }
+}

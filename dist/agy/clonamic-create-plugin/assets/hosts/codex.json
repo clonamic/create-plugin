@@ -1,0 +1,33 @@
+{
+  "host": "codex",
+  "display_name": "Codex",
+  "checked": "Codex CLI 0.179.0, 2026-12-31",
+  "manifest": {
+    "path": ".codex-plugin/plugin.json",
+    "fields": ["name", "version", "description", "author", "license", "keywords"]
+  },
+  "marketplace": {
+    "path": ".agents/plugins/marketplace.json",
+    "format": "codex"
+  },
+  "tools": {
+    "subagent": "spawn_agent",
+    "question-card": "request_user_input",
+    "todo-list": ["update_plan"]
+  },
+  "detect": {
+    "command": "codex"
+  },
+  "skill": {
+    "user-only": {
+      "file": {
+        "path": "agents/openai.yaml",
+        "text": "policy:\n  allow_implicit_invocation: false\n"
+      }
+    }
+  },
+  "install": {
+    "method": "marketplace",
+    "marketplace_name": "clonamic-create-plugin"
+  }
+}
