@@ -1,5 +1,10 @@
 # 변경 기록
 
+## 0.1.10 (2027-01-01)
+
+- RSI 10차: 4워크플로·10단계·5게이트·5종훅·상시규칙·서브에이전트·user-only·7개 eval을 포함한 대형 서비스 플러그인 풀 E2E를 구축해 Antigravity PreToolUse·PostToolUse matcher 누락 결함을 적발·수정
+- RSI 10차: OpenCode index.js에 always-on.md 1회 주입과 hooks/hook.py(session-start·prompt-submit·pre-tool·post-tool) 실행 지원을 추가하고, Claude Code 토큰 비용(~145 tok)·Codex prompt-input·OpenCode 활성 로더 실측 시험을 추가(61/61 통과)
+
 ## 0.1.9 (2027-01-01)
 
 - RSI 9차: 60개 레드팀 변이 스위트(M01~M60)로 전 게이트를 공격해 10개 실전 사각지대를 적발하고 사멸률 100% 달성(59/59 통과)

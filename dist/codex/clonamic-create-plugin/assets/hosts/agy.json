@@ -20,8 +20,8 @@
       "session-start": {"event": "SessionStart"},
       "prompt-submit": {"event": "PreInvocation"},
       "stop": {"event": "Stop"},
-      "pre-tool": {"event": "PreToolUse"},
-      "post-tool": {"event": "PostToolUse"}
+      "pre-tool": {"event": "PreToolUse", "matcher": ".*"},
+      "post-tool": {"event": "PostToolUse", "matcher": ".*"}
     }
   },
   "tools": {

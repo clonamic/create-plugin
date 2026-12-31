@@ -1,8 +1,17 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const HOOK_TIMEOUT_MS = 15_000;
+const HOOK_MODES = {
+  SessionStart: "session-start",
+  Prompt: "prompt-submit",
+  Stop: "stop",
+  ToolExecuteBefore: "pre-tool",
+  ToolExecuteAfter: "post-tool",
+};
 
 function readJson(relPath) {
   try {
@@ -10,6 +19,60 @@ function readJson(relPath) {
   } catch {
     return null;
   }
+}
+
+function readAlwaysOn() {
+  const file = path.join(HERE, "always-on.md");
+  if (!fs.existsSync(file)) return "";
+  try {
+    return fs.readFileSync(file, "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+function configuredHookModes() {
+  const cfg = readJson("hooks/hooks.json");
+  const root = cfg && typeof cfg.hooks === "object" ? cfg.hooks : null;
+  if (!root) return new Set();
+  const modes = new Set();
+  for (const eventName of Object.keys(root)) {
+    if (HOOK_MODES[eventName]) modes.add(HOOK_MODES[eventName]);
+  }
+  return modes;
+}
+
+function runHookScript(mode, payload) {
+  const script = path.join(HERE, "hooks", "hook.py");
+  if (!fs.existsSync(script)) return Promise.resolve({ ok: false, output: "" });
+  return new Promise((resolve) => {
+    let stdout = "";
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok, output: stdout.trim() });
+    };
+    const child = spawn("python3", ["-I", script, mode], {
+      cwd: HERE,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const timer = setTimeout(() => {
+      try { child.kill("SIGTERM"); } catch {}
+      finish(false);
+    }, HOOK_TIMEOUT_MS);
+    child.stdout?.on("data", (chunk) => {
+      if (stdout.length < 65_536) stdout += chunk.toString("utf8");
+    });
+    child.on("error", () => finish(false));
+    child.on("close", (code) => finish(code === 0));
+    try {
+      child.stdin?.end(JSON.stringify(payload || {}));
+    } catch {
+      finish(false);
+    }
+  });
 }
 
 function parseFrontmatter(raw) {
@@ -97,6 +160,8 @@ export default {
     if (!ctx) return () => {};
     const skills = discoverSkills();
     const agents = discoverAgents();
+    const alwaysOn = readAlwaysOn();
+    const hookModes = configuredHookModes();
     const registrations = [];
 
     if (skills.length > 0 && typeof ctx.skill?.transform === "function") {
@@ -161,7 +226,64 @@ export default {
       );
     }
 
+    const startedSessions = new Set();
+    const alwaysOnKey = `${PLUGIN_ID}:always-on`;
+    if (
+      typeof ctx.session?.hook === "function" &&
+      (alwaysOn || hookModes.has("session-start") || hookModes.has("prompt-submit"))
+    ) {
+      registrations.push(
+        await ctx.session.hook("prompt", async (event) => {
+          const sid = event?.sessionID;
+          if (sid && !startedSessions.has(sid)) {
+            startedSessions.add(sid);
+            if (alwaysOn && typeof ctx.session?.instructions?.entry?.put === "function") {
+              try {
+                await ctx.session.instructions.entry.put({
+                  sessionID: sid,
+                  key: alwaysOnKey,
+                  value: alwaysOn,
+                });
+              } catch {}
+            }
+            if (hookModes.has("session-start")) {
+              await runHookScript("session-start", { session_id: sid });
+            }
+          }
+          if (hookModes.has("prompt-submit")) {
+            await runHookScript("prompt-submit", {
+              session_id: sid || "",
+              prompt: event?.prompt?.text || "",
+            });
+          }
+        }),
+      );
+    }
+
+    if (typeof ctx.session?.hook === "function" && hookModes.has("pre-tool")) {
+      registrations.push(
+        await ctx.session.hook("tool.execute.before", async (event) => {
+          await runHookScript("pre-tool", {
+            session_id: event?.sessionID || "",
+            tool_name: event?.tool || "",
+          });
+        }),
+      );
+    }
+
+    if (typeof ctx.session?.hook === "function" && hookModes.has("post-tool")) {
+      registrations.push(
+        await ctx.session.hook("tool.execute.after", async (event) => {
+          await runHookScript("post-tool", {
+            session_id: event?.sessionID || "",
+            tool_name: event?.tool || "",
+          });
+        }),
+      );
+    }
+
     return async () => {
+      startedSessions.clear();
       await Promise.allSettled(registrations.map((reg) => reg?.dispose?.()));
     };
   },
