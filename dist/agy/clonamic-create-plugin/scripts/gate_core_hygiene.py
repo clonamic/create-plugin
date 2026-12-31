@@ -84,6 +84,24 @@ BUDGETS = {
 }
 
 
+DEFAULT_VALID_HOOK_MODES = frozenset({"session-start", "prompt-submit", "stop", "pre-tool", "post-tool"})
+
+
+def _collect_valid_hook_modes(repo: Path) -> set[str]:
+    modes = set(DEFAULT_VALID_HOOK_MODES)
+    hosts_dir = repo / "hosts"
+    if hosts_dir.is_dir():
+        for host_file in sorted(hosts_dir.glob("*.json")):
+            try:
+                data = json.loads(host_file.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                continue
+            events = data.get("hooks", {}).get("events", {}) if isinstance(data.get("hooks"), dict) else {}
+            if isinstance(events, dict):
+                modes.update(k for k in events if isinstance(k, str))
+    return modes
+
+
 def _collect_forbidden(repo: Path) -> tuple[list[re.Pattern[str]], list[re.Pattern[str]], list[re.Pattern[str]]]:
     hosts = set(DEFAULT_FORBIDDEN_HOSTS)
     tools = set(DEFAULT_FORBIDDEN_TOOLS)
@@ -247,6 +265,51 @@ def _check_plugin(
                 fix="Add a concise description to plugin.json.",
             )
         )
+
+    declared_hooks = meta.get("hooks")
+    if isinstance(declared_hooks, list) and declared_hooks:
+        valid_hook_modes = _collect_valid_hook_modes(repo)
+        for mode in declared_hooks:
+            if not isinstance(mode, str) or mode not in valid_hook_modes:
+                findings.append(
+                    Finding(
+                        code="UNKNOWN_HOOK_MODE",
+                        severity="error",
+                        file=rel_meta,
+                        line=1,
+                        message=f"Declared hook mode {mode!r} is not supported by any host ({sorted(valid_hook_modes)}).",
+                        fix=f"Use valid hook mode names from {sorted(valid_hook_modes)} in plugin.json.",
+                    )
+                )
+        hook_runner = plugin_dir / "hooks" / "hook.py"
+        if not hook_runner.is_file():
+            findings.append(
+                Finding(
+                    code="HOOK_RUNNER_MISSING",
+                    severity="error",
+                    file=rel_path(hook_runner, repo),
+                    line=0,
+                    message="plugin.json declares hooks, but hooks/hook.py runner is missing.",
+                    fix=f"Create {rel_path(hook_runner, repo)} handling the declared hook modes.",
+                )
+            )
+
+    always_on_file = plugin_dir / "always-on.md"
+    if always_on_file.is_file():
+        metrics["markdown_files"] += 1
+        if not always_on_file.read_text(encoding="utf-8").strip():
+            findings.append(
+                Finding(
+                    code="EMPTY_ALWAYS_ON",
+                    severity="error",
+                    file=rel_path(always_on_file, repo),
+                    line=1,
+                    message="always-on.md exists but is empty.",
+                    fix="Write concise always-on rules or remove the empty always-on.md file.",
+                )
+            )
+        else:
+            _scan_leakage(always_on_file, repo, host_rx, model_rx, tool_rx, findings)
 
     skills_dir = plugin_dir / "skills"
     if skills_dir.is_dir():
@@ -493,14 +556,22 @@ def _check_plugin(
                     )
                 )
 
-    # Validate scripts/**/*.py syntax and Python 3.12+ standard-library-only imports
+    # Validate scripts/**/*.py and hooks/**/*.py syntax, stdlib-only imports, and stub checks
     scripts_dir = plugin_dir / "scripts"
+    hooks_dir = plugin_dir / "hooks"
+    py_files_to_check: list[Path] = []
+    local_mods = {"lib"}
     if scripts_dir.is_dir():
-        local_mods = {"lib"} | {p.stem for p in scripts_dir.glob("*.py")}
+        local_mods |= {p.stem for p in scripts_dir.glob("*.py")}
         if (scripts_dir / "lib").is_dir():
             local_mods |= {p.stem for p in (scripts_dir / "lib").glob("*.py")}
+        py_files_to_check.extend(sorted(scripts_dir.rglob("*.py")))
+    if hooks_dir.is_dir():
+        local_mods |= {p.stem for p in hooks_dir.glob("*.py")}
+        py_files_to_check.extend(sorted(hooks_dir.rglob("*.py")))
+    if py_files_to_check:
         stdlib = sys.stdlib_module_names | {"__future__"}
-        for pyf in sorted(scripts_dir.rglob("*.py")):
+        for pyf in py_files_to_check:
             rel_p = rel_path(pyf, repo)
             py_raw = pyf.read_text(encoding="utf-8")
             try:
@@ -518,18 +589,24 @@ def _check_plugin(
                 )
                 continue
             for node in ast.walk(tree):
-                if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
-                    if isinstance(node.exc.func, ast.Name) and node.exc.func.id == "NotImplementedError":
-                        findings.append(
-                            Finding(
-                                code="PLACEHOLDER_STUB",
-                                severity="error",
-                                file=rel_p,
-                                line=node.lineno,
-                                message="Unimplemented NotImplementedError stub left in gate/helper script.",
-                                fix="Implement the deterministic check before shipping.",
-                            )
+                if isinstance(node, ast.Raise) and (
+                    (
+                        isinstance(node.exc, ast.Call)
+                        and isinstance(node.exc.func, ast.Name)
+                        and node.exc.func.id == "NotImplementedError"
+                    )
+                    or (isinstance(node.exc, ast.Name) and node.exc.id == "NotImplementedError")
+                ):
+                    findings.append(
+                        Finding(
+                            code="PLACEHOLDER_STUB",
+                            severity="error",
+                            file=rel_p,
+                            line=node.lineno,
+                            message="Unimplemented NotImplementedError stub left in gate/helper script.",
+                            fix="Implement the deterministic check before shipping.",
                         )
+                    )
                 elif isinstance(node, ast.Import):
                     for alias in node.names:
                         top = alias.name.split(".", 1)[0]
@@ -619,6 +696,26 @@ def _check_plugin(
     return metrics
 
 
+def _is_trivial_test_stmt(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.Pass):
+        return True
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis:
+        return True
+    if isinstance(stmt, ast.Assert) and isinstance(stmt.test, ast.Constant) and stmt.test.value is True:
+        return True
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        call = stmt.value
+        if (
+            isinstance(call.func, ast.Attribute)
+            and call.func.attr == "assertTrue"
+            and len(call.args) == 1
+            and isinstance(call.args[0], ast.Constant)
+            and call.args[0].value is True
+        ):
+            return True
+    return False
+
+
 def _check_fake_tests(repo: Path, findings: list[Finding]) -> None:
     tests_dir = repo / "tests"
     if not tests_dir.is_dir():
@@ -632,25 +729,17 @@ def _check_fake_tests(repo: Path, findings: list[Finding]) -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
                 stmts = [s for s in node.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str))]
-                if len(stmts) == 1 and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Call):
-                    call = stmts[0].value
-                    if (
-                        isinstance(call.func, ast.Attribute)
-                        and call.func.attr == "assertTrue"
-                        and len(call.args) == 1
-                        and isinstance(call.args[0], ast.Constant)
-                        and call.args[0].value is True
-                    ):
-                        findings.append(
-                            Finding(
-                                code="FAKE_TEST",
-                                severity="error",
-                                file=rel_t,
-                                line=node.lineno,
-                                message=f"Test '{node.name}' only asserts True without exercising real behavior.",
-                                fix="Replace with real clean-pass, mutation-fail, and error-path assertions.",
-                            )
+                if not stmts or all(_is_trivial_test_stmt(s) for s in stmts):
+                    findings.append(
+                        Finding(
+                            code="FAKE_TEST",
+                            severity="error",
+                            file=rel_t,
+                            line=node.lineno,
+                            message=f"Test '{node.name}' does not exercise any real behavior (pass / assert True).",
+                            fix="Replace with real clean-pass, mutation-fail, and error-path assertions.",
                         )
+                    )
 
 
 def run(repo: Path) -> tuple[list[Finding], dict[str, object], bool]:

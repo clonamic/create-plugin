@@ -1,5 +1,10 @@
 # 변경 기록
 
+## 0.1.9 (2027-01-01)
+
+- RSI 9차: 60개 레드팀 변이 스위트(M01~M60)로 전 게이트를 공격해 10개 실전 사각지대를 적발하고 사멸률 100% 달성(59/59 통과)
+- RSI 9차: always-on.md 누출·훅 실행기 누락·미등록 훅 모드·괄호 없는 NotImplementedError·빈 pass 테스트·경로 탈출(PATH_ESCAPE)·다중 && 체이닝 CLI 플래그·assets/hosts 역방향 드리프트·빈 hooks.json·미변환 user-only 차단을 Python과 Rust 엔진에 반영
+
 ## 0.1.8 (2026-12-31)
 
 - RSI 8차: 외부 크레이트 0개의 순수 Rust std 기반 clonamic-gate-graph 네이티브 엔진(assets/rust/gate-graph)을 구현해 Python 대비 13.18배 속도 향상(p95 119.66ms -> 9.08ms)을 실측 증명

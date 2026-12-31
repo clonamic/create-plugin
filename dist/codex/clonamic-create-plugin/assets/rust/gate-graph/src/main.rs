@@ -237,6 +237,19 @@ fn canonical_or(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+fn is_within_plugin(plugin_can: &Path, target_rel: &str, tp: &Path) -> bool {
+    if Path::new(target_rel)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if tp.exists() {
+        return canonical_or(tp).starts_with(plugin_can);
+    }
+    true
+}
+
 fn main() {
     let started = Instant::now();
     let args: Vec<String> = env::args().skip(1).collect();
@@ -294,6 +307,7 @@ fn main() {
         }
 
         for plugin_dir in sources {
+            let plugin_can = canonical_or(&plugin_dir);
             let plugin_name = plugin_dir
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -318,6 +332,17 @@ fn main() {
             for hit in extract_references(&router_raw) {
                 refs_checked += 1;
                 let tp = plugin_dir.join(&hit.target);
+                if !is_within_plugin(&plugin_can, &hit.target, &tp) {
+                    findings.push(Finding {
+                        code: "PATH_ESCAPE",
+                        severity: "error",
+                        file: rel_posix(&router, &repo),
+                        line: hit.line,
+                        message: format!("Reference '{}' escapes plugin root directory.", hit.target),
+                        fix: "Keep all internal plugin references strictly inside the plugin source directory.".to_string(),
+                    });
+                    continue;
+                }
                 if !tp.exists() {
                     findings.push(Finding {
                         code: "BROKEN_REF",
@@ -376,6 +401,17 @@ fn main() {
                 for hit in extract_references(&pb_raw) {
                     refs_checked += 1;
                     let tp = plugin_dir.join(&hit.target);
+                    if !is_within_plugin(&plugin_can, &hit.target, &tp) {
+                        findings.push(Finding {
+                            code: "PATH_ESCAPE",
+                            severity: "error",
+                            file: rel_posix(&pb, &repo),
+                            line: hit.line,
+                            message: format!("Reference '{}' escapes plugin root directory.", hit.target),
+                            fix: "Keep all internal plugin references strictly inside the plugin source directory.".to_string(),
+                        });
+                        continue;
+                    }
                     if !tp.exists() {
                         findings.push(Finding {
                             code: "BROKEN_REF",
@@ -439,6 +475,17 @@ fn main() {
                     for hit in extract_references(&raw_leaf) {
                         refs_checked += 1;
                         let tp = plugin_dir.join(&hit.target);
+                        if !is_within_plugin(&plugin_can, &hit.target, &tp) {
+                            findings.push(Finding {
+                                code: "PATH_ESCAPE",
+                                severity: "error",
+                                file: rel_posix(&md, &repo),
+                                line: hit.line,
+                                message: format!("Reference '{}' escapes plugin root directory.", hit.target),
+                                fix: "Keep all internal plugin references strictly inside the plugin source directory.".to_string(),
+                            });
+                            continue;
+                        }
                         if !tp.exists() {
                             findings.push(Finding {
                                 code: "BROKEN_REF",

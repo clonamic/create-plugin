@@ -197,7 +197,7 @@ def run(repo: Path, *, dist_override: Path | None = None, skip_cli: bool = False
                         )
                     else:
                         try:
-                            json.loads(hfile.read_text(encoding="utf-8"))
+                            hdata = json.loads(hfile.read_text(encoding="utf-8"))
                         except json.JSONDecodeError as exc:
                             findings.append(
                                 Finding(
@@ -209,6 +209,24 @@ def run(repo: Path, *, dist_override: Path | None = None, skip_cli: bool = False
                                     fix="Regenerate dist/ with build_wrappers.py.",
                                 )
                             )
+                        else:
+                            root_key = host["hooks"].get("root", "hooks").replace("{plugin}", plugin_name)
+                            if (
+                                not isinstance(hdata, dict)
+                                or root_key not in hdata
+                                or not isinstance(hdata[root_key], dict)
+                                or not hdata[root_key]
+                            ):
+                                findings.append(
+                                    Finding(
+                                        code="DIST_HOOKS_MALFORMED",
+                                        severity="error",
+                                        file=rel_path(hfile, repo),
+                                        line=1,
+                                        message=f"Hooks config must contain a non-empty '{root_key}' event map.",
+                                        fix="Regenerate dist/ with build_wrappers.py.",
+                                    )
+                                )
 
             always_on_cfg = host.get("always_on")
             if isinstance(always_on_cfg, dict) and (src / "always-on.md").is_file():
@@ -250,12 +268,46 @@ def run(repo: Path, *, dist_override: Path | None = None, skip_cli: bool = False
                     )
                 )
 
+            # Verify user-only skills were converted properly for this host
+            sidecar_cfg = host.get("skill", {}).get("user-only", {}).get("file")
+            for src_skill in sorted((src / "skills").glob("*/SKILL.md")) if (src / "skills").is_dir() else []:
+                dist_skill = bundle / "skills" / src_skill.parent.name / "SKILL.md"
+                if not dist_skill.is_file():
+                    continue
+                dist_skill_text = dist_skill.read_text(encoding="utf-8")
+                if "user-only: true\n" in dist_skill_text:
+                    findings.append(
+                        Finding(
+                            code="USER_ONLY_UNCONVERTED",
+                            severity="error",
+                            file=rel_path(dist_skill, repo),
+                            line=1,
+                            message="Unconverted 'user-only: true' marker remains in built skill frontmatter.",
+                            fix="Run build_wrappers.py to translate user-only markers into host-native settings.",
+                        )
+                    )
+                if "user-only: true\n" in src_skill.read_text(encoding="utf-8") and isinstance(sidecar_cfg, dict):
+                    sidecar = dist_skill.parent / sidecar_cfg["path"]
+                    if not sidecar.is_file():
+                        findings.append(
+                            Finding(
+                                code="USER_ONLY_SIDECAR_MISSING",
+                                severity="error",
+                                file=rel_path(sidecar, repo),
+                                line=0,
+                                message=f"Host '{host_id}' requires user-only sidecar '{sidecar_cfg['path']}'.",
+                                fix="Run build_wrappers.py to generate host user-only sidecar files.",
+                            )
+                        )
+
             assets_hosts = src / "assets" / "hosts"
             if assets_hosts.is_dir() and host_id == hosts[0]["host"]:
+                expected_rels: set[Path] = set()
                 for root_hf in sorted(hosts_dir.rglob("*")):
                     if not root_hf.is_file() or root_hf.name == ".DS_Store":
                         continue
                     rel_h = root_hf.relative_to(hosts_dir)
+                    expected_rels.add(rel_h)
                     asset_hf = assets_hosts / rel_h
                     if not asset_hf.is_file() or asset_hf.read_bytes() != root_hf.read_bytes():
                         findings.append(
@@ -266,6 +318,21 @@ def run(repo: Path, *, dist_override: Path | None = None, skip_cli: bool = False
                                 line=0,
                                 message=f"Scaffold host template 'assets/hosts/{rel_h.as_posix()}' drifted from root hosts/.",
                                 fix=f"Sync hosts/{rel_h.as_posix()} into {rel_path(asset_hf, repo)} and rebuild.",
+                            )
+                        )
+                for asset_hf in sorted(assets_hosts.rglob("*")):
+                    if not asset_hf.is_file() or asset_hf.name == ".DS_Store":
+                        continue
+                    rel_a = asset_hf.relative_to(assets_hosts)
+                    if rel_a not in expected_rels:
+                        findings.append(
+                            Finding(
+                                code="ASSETS_HOST_DRIFT",
+                                severity="error",
+                                file=rel_path(asset_hf, repo),
+                                line=0,
+                                message=f"Stale host template 'assets/hosts/{rel_a.as_posix()}' does not exist in root hosts/.",
+                                fix=f"Remove stale file {rel_path(asset_hf, repo)} and rebuild.",
                             )
                         )
 

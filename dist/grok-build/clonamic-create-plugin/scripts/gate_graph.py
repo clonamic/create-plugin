@@ -73,13 +73,13 @@ def _extract_shell_invocations(raw: str) -> list[tuple[str, list[str], int]]:
             while cmd_line.rstrip().endswith("\\") and idx + 1 < len(lines):
                 idx += 1
                 cmd_line = cmd_line.rstrip()[:-1] + " " + lines[idx].strip()
-            sm = SHELL_SCRIPT_RE.search(cmd_line)
-            if sm:
+            masked_line = re.sub(r"<[^>\n]+>", "PLACEHOLDER", cmd_line)
+            for seg in re.split(r"(?:&&|\|\||;|\s\|\s)", masked_line):
+                sm = SHELL_SCRIPT_RE.search(seg)
+                if not sm:
+                    continue
                 script_rel = sm.group(1)
-                after = cmd_line[sm.end() :]
-                # Mask angle-bracket placeholders (<repo>, <install|update>) before splitting shell operators
-                after = re.sub(r"<[^>\n]+>", "PLACEHOLDER", after)
-                after = re.split(r"(?:&&|\|\||;|\s\|\s|\s>\s)", after, maxsplit=1)[0]
+                after = re.split(r"\s>\s", seg[sm.end() :], maxsplit=1)[0]
                 try:
                     tokens = shlex.split(after)
                 except ValueError:
@@ -118,8 +118,15 @@ def _imported_lib_modules(py_file: Path) -> set[str]:
     return mods
 
 
+def _is_within_plugin(plugin_root_resolved: Path, target_rel: str, target_resolved: Path) -> bool:
+    if ".." in Path(target_rel).parts:
+        return False
+    return target_resolved.is_relative_to(plugin_root_resolved)
+
+
 def _check_plugin(plugin_dir: Path, repo: Path, findings: list[Finding]) -> dict[str, int]:
     plugin_name = plugin_dir.name
+    plugin_root_resolved = plugin_dir.resolve()
     router = plugin_dir / "skills" / plugin_name / "SKILL.md"
     stats = {
         "playbooks": 0,
@@ -149,6 +156,18 @@ def _check_plugin(plugin_dir: Path, repo: Path, findings: list[Finding]) -> dict
     for hit in router_refs:
         stats["references_checked"] += 1
         target_path = (plugin_dir / hit.target).resolve()
+        if not _is_within_plugin(plugin_root_resolved, hit.target, target_path):
+            findings.append(
+                Finding(
+                    code="PATH_ESCAPE",
+                    severity="error",
+                    file=rel_path(router, repo),
+                    line=hit.line,
+                    message=f"Reference '{hit.target}' escapes plugin root directory.",
+                    fix="Keep all internal plugin references strictly inside the plugin source directory.",
+                )
+            )
+            continue
         if not target_path.exists():
             findings.append(
                 Finding(
@@ -211,6 +230,18 @@ def _check_plugin(plugin_dir: Path, repo: Path, findings: list[Finding]) -> dict
         for hit in extract_references(pb_raw):
             stats["references_checked"] += 1
             target_path = (plugin_dir / hit.target).resolve()
+            if not _is_within_plugin(plugin_root_resolved, hit.target, target_path):
+                findings.append(
+                    Finding(
+                        code="PATH_ESCAPE",
+                        severity="error",
+                        file=rel_path(pb, repo),
+                        line=hit.line,
+                        message=f"Reference '{hit.target}' escapes plugin root directory.",
+                        fix="Keep all internal plugin references strictly inside the plugin source directory.",
+                    )
+                )
+                continue
             if not target_path.exists():
                 findings.append(
                     Finding(
@@ -297,6 +328,18 @@ def _check_plugin(plugin_dir: Path, repo: Path, findings: list[Finding]) -> dict
             for hit in extract_references(md_file.read_text(encoding="utf-8")):
                 stats["references_checked"] += 1
                 target_path = (plugin_dir / hit.target).resolve()
+                if not _is_within_plugin(plugin_root_resolved, hit.target, target_path):
+                    findings.append(
+                        Finding(
+                            code="PATH_ESCAPE",
+                            severity="error",
+                            file=rel_path(md_file, repo),
+                            line=hit.line,
+                            message=f"Reference '{hit.target}' escapes plugin root directory.",
+                            fix="Keep all internal plugin references strictly inside the plugin source directory.",
+                        )
+                    )
+                    continue
                 if not target_path.exists():
                     findings.append(
                         Finding(
@@ -355,6 +398,11 @@ def _check_plugin(plugin_dir: Path, repo: Path, findings: list[Finding]) -> dict
                 )
             else:
                 used_libs |= _imported_lib_modules(py_file)
+
+        hooks_dir = plugin_dir / "hooks"
+        if hooks_dir.is_dir():
+            for hpy in sorted(hooks_dir.glob("*.py")):
+                used_libs |= _imported_lib_modules(hpy)
 
         lib_dir = scripts_dir / "lib"
         if lib_dir.is_dir():
