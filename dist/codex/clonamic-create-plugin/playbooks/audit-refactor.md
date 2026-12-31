@@ -39,7 +39,7 @@ python3 <plugin-root>/scripts/gate_blueprint.py --blueprint <refactor-blueprint.
 ## S3. 파일럿 이관과 잔여 전환
 
 - Trigger: **S2** approved.
-- Modules and principles: `modules/pilot-verification.md`, `modules/host-wrapper-spec.md`.
+- Modules and principles: `modules/pilot-verification.md`.
 - Gate commands:
 
 ```bash

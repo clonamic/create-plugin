@@ -623,6 +623,8 @@ def _render_playbook(wf: dict[str, Any], *, include_gate_all: bool = False) -> s
             lines.append(f"- Modules and principles: {refs}.")
         if step.get("schema_path"):
             lines.append(f"- Schema: `{step['schema_path']}`.")
+        if include_gate_all and is_last and step.get("schema_path") != "schemas/gate-report.schema.json":
+            lines.append("- Report schema: `schemas/gate-report.schema.json`.")
         cmds: list[str] = []
         if step["script_gate"] and step.get("script_path"):
             cmds.append(f"python3 <plugin-root>/{step['script_path']} --repo <repo> --json")
