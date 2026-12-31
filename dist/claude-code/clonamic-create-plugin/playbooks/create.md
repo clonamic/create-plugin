@@ -77,6 +77,21 @@ python3 <plugin-root>/scripts/gate_all.py --repo <repo> --json
 - Pass condition: All configured host bundles build cleanly with zero drift, installed host validators pass, and publish hygiene exits `0`.
 - On failure (`exit 1`): Return to **S3** or **S4** to fix source defects, then re-run **S5**.
 
+## S6. 행동 평가와 초기 RSI 기준선 고정
+
+- Trigger: **S5** exits `0`.
+- Gate commands:
+
+```bash
+python3 <plugin-root>/scripts/scaffold_eval.py --init --repo <repo> --out <repo>/tests/evals --json
+python3 <plugin-root>/scripts/scaffold_eval.py --validate <repo>/tests/evals --json
+python3 <repo>/tests/evals/eval_runner.py --self-check --json
+python3 <plugin-root>/scripts/gate_rsi.py --snapshot --repo <repo> --out <repo>/local_docs/rsi-baseline.json --json
+```
+
+- Pass condition: Behavioral eval cases cover all playbooks and four required categories, `eval_runner.py --self-check` exits `0`, and the initial quantitative baseline snapshot saves cleanly.
+- On failure (`exit 1`): Repair failing eval cases or baseline metrics and re-run **S6**.
+
 ## 보고
 
-보고에는 생성한 플러그인 이름, 파일럿 검증 결과, 구현한 워크플로·모듈·게이트 수, 전체 단위·변이 시험 통과 수와 호스트 검증 결과를 평문 한국어로 적는다.
+보고에는 생성한 플러그인 이름, 파일럿 검증 결과, 구현한 워크플로·모듈·게이트 수, 전체 단위·변이·행동 평가 통과 수와 호스트 검증 결과를 평문 한국어로 적는다.

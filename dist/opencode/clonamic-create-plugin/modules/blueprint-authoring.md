@@ -38,7 +38,16 @@ Every non-trivial plugin creation or refactor starts with a machine-validated `b
 7. **관측 가능성과 스키마 계약**:
    - Every inter-step handoff artifact and gate output must declare a JSON Schema under `schemas/*.schema.json`.
 
-## 2. 흔한 설계 안티패턴 대조표 (Bad vs Good)
+## 2. 도메인별 서비스 설계 카탈로그 (4대 아키텍처 패턴)
+
+| 도메인 유형 | 권장 워크플로 분할 | 필수 결정적 게이트·스키마 | 보안·롤백 경계 |
+|---|---|---|---|
+| 코드·정적 분석·빌드 | `analyze` / `fix-verify` / `release` | AST·참조·보안 불변식 게이트 + `gate-report.schema.json` | 쓰기 단계 뒤 반드시 회귀 시험 게이트 배치, 실패 시 직전 단계 복귀 |
+| 문서·데이터 변환 | `extract` / `validate` / `transform` | 입력/출력 계약 JSON Schema + 인코딩·무결성 검사 게이트 | 원본 파일 불변 보존, 스키마 위반 시 변환 중단(`abort`) |
+| 외부 도구·설치·운영 | `status` / `plan-dryrun` / `apply` | 상태 비교·설정 스키마·권한 점검 게이트 | 기본 `--dry-run`, `--apply` 명시 시에만 반영, 실패 시 원상 복구 |
+| 멀티에이전트 리뷰·창작 | `draft` / `review` / `verify` | 역할 격리(`disallowedTools`) + 독립 대조·출력 규격 게이트 | 읽기 전용 리뷰어 에이전트 분리, `always-on`은 핵심 불변 규칙만 `< 4KB` 유지 |
+
+## 3. 흔한 설계 안티패턴 대조표 (Bad vs Good)
 
 | 안티패턴 (Bad) | 문제점 | 장인 설계 (Good) |
 |---|---|---|
@@ -51,10 +60,12 @@ Every non-trivial plugin creation or refactor starts with a machine-validated `b
 | 모든 워크플로를 파일럿 검증 없이 일괄 생성 | 첫 스키마/경로 결함이 N배 복제됨 | 파일럿 1개를 실제 실행·변이 시험 통과 후 1개씩 팬아웃 |
 | `hooks`만 선언하고 실행기·매처·폴백 미설계 | 런타임 무음 실패 또는 호스트 검증 탈락 | `hooks/hook.py` 구현 + 이벤트별 래핑 규약 + 계약 시험 동시 작성 |
 
-## 3. 검증 전 최종 자가 점검
+## 4. 검증 전 최종 자가 점검
 
 Before running the blueprint gate and presenting the 6-column table to the user, verify:
 - Every declared `module` and `principle` is referenced by at least one workflow (and every `module` by 2+ workflows when the blueprint has 2+ workflows).
+- Every `on_fail_goto` points to the current step, an earlier step, or `"abort"` (never forward), and every mutating or schema-producing step has a deterministic script gate at or after it.
+- Each workflow stays within `<= 8` steps and `worst_path_est_tokens <= 8000` so every session path remains compact.
 - Every `script_path` starts with `scripts/` and ends with `.py`; every `schema_path` starts with `schemas/` and ends with `.json`.
 - Every `user_only_skills[].id` is unique and distinct from `plugin.name`.
 - No host, vendor model, or host-specific tool identifiers appear anywhere in blueprint prose.

@@ -190,7 +190,23 @@ def run(repo: Path, *, input_json: Path | None = None) -> tuple[list[Finding], d
                 {{}},
                 True,
             )
-        data = json.loads(input_json.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(input_json.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            return (
+                [
+                    Finding(
+                        code="INPUT_INVALID_JSON",
+                        severity="error",
+                        file=str(input_json),
+                        line=exc.lineno,
+                        message=f"Malformed input JSON: {{exc.msg}}",
+                        fix=f"Fix JSON syntax in {{input_json}}.",
+                    )
+                ],
+                {{}},
+                True,
+            )
         for v in validate_data(data, schema):
             findings.append(
                 Finding(
@@ -356,7 +372,99 @@ if __name__ == "__main__":
     sys.exit(main())
 '''
 
-REAL_PILOT_TEST_TEMPLATE = '''"""Executable contract, hook, and mutation tests for {plugin_name} ({pilot_id})."""
+GATE_ALL_TEMPLATE = '''#!/usr/bin/env python3
+"""Master parallel gate runner for {plugin_name}: executes every scripts/gate_*.py in one process."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+if sys.version_info < (3, 12):
+    sys.exit("gate_all.py requires Python 3.12+.")
+
+sys.dont_write_bytecode = True
+
+from lib.report import Finding, build_report, emit_report, plugin_root_from
+
+
+def _run_gate_file(gate_file: Path, repo: Path) -> tuple[str, list[Finding], bool, float]:
+    t0 = time.perf_counter()
+    spec = importlib.util.spec_from_file_location(gate_file.stem, gate_file)
+    if spec is None or spec.loader is None:
+        return gate_file.stem, [], True, 0.0
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    g_findings, _, g_err = mod.run(repo)
+    return gate_file.stem, g_findings, g_err, round((time.perf_counter() - t0) * 1000.0, 2)
+
+
+def run(repo: Path) -> tuple[list[Finding], dict[str, Any], bool]:
+    if not repo.is_dir():
+        return (
+            [
+                Finding(
+                    code="REPO_NOT_FOUND",
+                    severity="error",
+                    file=str(repo),
+                    line=0,
+                    message=f"Target repository not found: {{repo}}",
+                    fix="Pass a valid directory via --repo.",
+                )
+            ],
+            {{}},
+            True,
+        )
+    scripts_dir = Path(__file__).resolve().parent
+    gate_files = sorted(p for p in scripts_dir.glob("gate_*.py") if p.name != "gate_all.py")
+    if not gate_files:
+        return [], {{"gates_total": 0, "gates_passed": 0, "stages": []}}, False
+
+    with ThreadPoolExecutor(max_workers=min(8, len(gate_files))) as pool:
+        futs = [pool.submit(_run_gate_file, gf, repo) for gf in gate_files]
+        results = [f.result() for f in futs]
+
+    findings: list[Finding] = []
+    stages: list[dict[str, Any]] = []
+    any_err = False
+    passed = 0
+    for name, g_findings, g_err, dur_ms in results:
+        has_err = any(f.severity == "error" for f in g_findings)
+        if g_err:
+            any_err = True
+            st, rc = "error", 2
+        elif has_err:
+            st, rc = "fail", 1
+        else:
+            st, rc = "pass", 0
+            passed += 1
+        findings.extend(g_findings)
+        stages.append({{"gate": name, "status": st, "exit_code": rc, "findings": len(g_findings), "duration_ms": dur_ms}})
+    return findings, {{"gates_total": len(gate_files), "gates_passed": passed, "stages": stages}}, any_err
+
+
+def main(argv: list[str] | None = None) -> int:
+    started = time.perf_counter()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", type=Path, default=Path.cwd())
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    findings, metrics, err = run(args.repo)
+    report = build_report("gate_all", args.repo, findings, metrics, started, error_mode=err)
+    schema = plugin_root_from(__file__) / "schemas" / "gate-report.schema.json"
+    return emit_report(report, as_json=args.json, schema_path=schema)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+REAL_PILOT_TEST_TEMPLATE = '''"""Executable contract, schema mutation, hook, and master-gate tests for {plugin_name} ({wf_id})."""
 
 from __future__ import annotations
 
@@ -369,13 +477,19 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PLUGIN_DIR = REPO / "source" / "{plugin_name}"
-PILOT_SCRIPTS = {pilot_scripts!r}
+WF_ID = {wf_id!r}
+WF_SCRIPTS = {wf_scripts!r}
+SCHEMA_SCRIPTS = {schema_scripts!r}
 HOOK_MODES = {hook_modes!r}
+IS_PILOT = {is_pilot!r}
 
 
-class PilotContractTests(unittest.TestCase):
-    def test_pilot_gates_pass_clean_repo(self) -> None:
-        for rel in PILOT_SCRIPTS:
+class WorkflowContractTests(unittest.TestCase):
+    def test_workflow_playbook_and_gates_pass_clean_repo(self) -> None:
+        pb = PLUGIN_DIR / "playbooks" / f"{{WF_ID}}.md"
+        self.assertTrue(pb.is_file())
+        self.assertIn("Pass condition", pb.read_text(encoding="utf-8"))
+        for rel in WF_SCRIPTS:
             proc = subprocess.run(
                 [sys.executable, str(PLUGIN_DIR / rel), "--repo", str(REPO), "--json"],
                 capture_output=True,
@@ -386,28 +500,74 @@ class PilotContractTests(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["status"], "pass")
             self.assertEqual(payload["findings"], [])
+        if IS_PILOT:
+            master = PLUGIN_DIR / "scripts" / "gate_all.py"
+            self.assertTrue(master.is_file())
+            mproc = subprocess.run(
+                [sys.executable, str(master), "--repo", str(REPO), "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(mproc.returncode, 0, mproc.stdout + mproc.stderr)
+            mpayload = json.loads(mproc.stdout)
+            self.assertEqual(mpayload["status"], "pass")
 
-    def test_pilot_gates_fail_empty_repo_and_error_missing_repo(self) -> None:
+    def test_workflow_gates_fail_empty_repo_and_schema_mutations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            for rel in PILOT_SCRIPTS:
+            root = Path(tmp)
+            for rel in WF_SCRIPTS:
                 script = PLUGIN_DIR / rel
                 empty = subprocess.run(
-                    [sys.executable, str(script), "--repo", tmp, "--json"],
+                    [sys.executable, str(script), "--repo", str(root), "--json"],
                     capture_output=True,
                     text=True,
                     check=False,
                 )
                 self.assertEqual(empty.returncode, 1, empty.stdout + empty.stderr)
                 missing = subprocess.run(
-                    [sys.executable, str(script), "--repo", str(Path(tmp) / "does-not-exist"), "--json"],
+                    [sys.executable, str(script), "--repo", str(root / "does-not-exist"), "--json"],
                     capture_output=True,
                     text=True,
                     check=False,
                 )
                 self.assertEqual(missing.returncode, 2, missing.stdout + missing.stderr)
 
+            for rel in SCHEMA_SCRIPTS:
+                script = PLUGIN_DIR / rel
+                good_in = root / "good.json"
+                good_in.write_text("{{}}\\n", encoding="utf-8")
+                ok = subprocess.run(
+                    [sys.executable, str(script), "--repo", str(REPO), "--input", str(good_in), "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+                bad_type = root / "wrong_type.json"
+                bad_type.write_text("[]\\n", encoding="utf-8")
+                viol = subprocess.run(
+                    [sys.executable, str(script), "--repo", str(REPO), "--input", str(bad_type), "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(viol.returncode, 1, viol.stdout + viol.stderr)
+                self.assertIn("CONTRACT_SCHEMA_VIOLATION", {{f["code"] for f in json.loads(viol.stdout)["findings"]}})
+
+                bad_json = root / "malformed.json"
+                bad_json.write_text("{{broken", encoding="utf-8")
+                err = subprocess.run(
+                    [sys.executable, str(script), "--repo", str(REPO), "--input", str(bad_json), "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(err.returncode, 2, err.stdout + err.stderr)
+
     def test_declared_hook_runner_handles_all_modes_and_rejects_unknown(self) -> None:
-        if not HOOK_MODES:
+        if not HOOK_MODES or not IS_PILOT:
             self.assertTrue((PLUGIN_DIR / "plugin.json").is_file())
             return
         runner = PLUGIN_DIR / "hooks" / "hook.py"
@@ -439,7 +599,7 @@ if __name__ == "__main__":
 '''
 
 
-def _render_playbook(wf: dict[str, Any]) -> str:
+def _render_playbook(wf: dict[str, Any], *, include_gate_all: bool = False) -> str:
     lines = [
         "---",
         f"name: {wf['title']}",
@@ -452,7 +612,9 @@ def _render_playbook(wf: dict[str, Any]) -> str:
         "Run each step in sequence. Never advance past a failing script gate.",
         "",
     ]
-    for step in wf["steps"]:
+    steps = wf["steps"]
+    for idx, step in enumerate(steps):
+        is_last = idx == len(steps) - 1
         lines.append(f"## {step['id']}. {step['name']}")
         lines.append("")
         lines.append(f"- Trigger: {step['branch_condition']}")
@@ -461,11 +623,16 @@ def _render_playbook(wf: dict[str, Any]) -> str:
             lines.append(f"- Modules and principles: {refs}.")
         if step.get("schema_path"):
             lines.append(f"- Schema: `{step['schema_path']}`.")
+        cmds: list[str] = []
         if step["script_gate"] and step.get("script_path"):
+            cmds.append(f"python3 <plugin-root>/{step['script_path']} --repo <repo> --json")
+        if include_gate_all and is_last and "python3 <plugin-root>/scripts/gate_all.py --repo <repo> --json" not in cmds:
+            cmds.append("python3 <plugin-root>/scripts/gate_all.py --repo <repo> --json")
+        if cmds:
             lines.append("- Gate command:")
             lines.append("")
             lines.append("```bash")
-            lines.append(f"python3 <plugin-root>/{step['script_path']} --repo <repo> --json")
+            lines.extend(cmds)
             lines.append("```")
             lines.append("")
         lines.append(f"- Pass condition: {step['pass_condition']}")
@@ -512,10 +679,12 @@ def _write_workflow_assets(
     blueprint: dict[str, Any],
     wf: dict[str, Any],
     created: list[str],
+    *,
+    include_gate_all: bool = False,
 ) -> None:
     pb_path = plugin_dir / "playbooks" / f"{wf['id']}.md"
     pb_path.parent.mkdir(parents=True, exist_ok=True)
-    pb_path.write_text(_render_playbook(wf), encoding="utf-8")
+    pb_path.write_text(_render_playbook(wf, include_gate_all=include_gate_all), encoding="utf-8")
     created.append(f"playbooks/{wf['id']}.md")
 
     mod_map = {m["id"]: m for m in blueprint["modules"]}
@@ -608,6 +777,45 @@ def _write_workflow_assets(
                         encoding="utf-8",
                     )
                 created.append(step["script_path"])
+
+
+def _write_workflow_test(
+    target_repo: Path,
+    plugin_name: str,
+    wf: dict[str, Any],
+    hook_modes: list[str],
+    *,
+    is_pilot: bool,
+    created: list[str],
+) -> None:
+    tests_dir = target_repo / "tests"
+    tests_dir.mkdir(parents=True, exist_ok=True)
+    wf_scripts = [
+        step["script_path"]
+        for step in wf["steps"]
+        if step["script_gate"] and step.get("script_path")
+    ]
+    schema_scripts = [
+        step["script_path"]
+        for step in wf["steps"]
+        if step["script_gate"]
+        and step.get("script_path")
+        and step.get("schema_path")
+        and step["schema_path"] != "schemas/gate-report.schema.json"
+    ]
+    test_file = tests_dir / f"test_{wf['id'].replace('-', '_')}.py"
+    test_file.write_text(
+        REAL_PILOT_TEST_TEMPLATE.format(
+            plugin_name=plugin_name,
+            wf_id=wf["id"],
+            wf_scripts=wf_scripts,
+            schema_scripts=schema_scripts,
+            hook_modes=hook_modes,
+            is_pilot=is_pilot,
+        ),
+        encoding="utf-8",
+    )
+    created.append(f"tests/{test_file.name}")
 
 
 def run(
@@ -769,30 +977,19 @@ def run(
         created.extend(["source/plugin.json", "scripts/lib/", "schemas/gate-report.schema.json"])
 
         wf = workflows[pilot_id]
-        _write_workflow_assets(plugin_dir, blueprint, wf, created)
+        _write_workflow_assets(plugin_dir, blueprint, wf, created, include_gate_all=True)
+
+        gate_all_path = plugin_dir / "scripts" / "gate_all.py"
+        gate_all_path.parent.mkdir(parents=True, exist_ok=True)
+        gate_all_path.write_text(GATE_ALL_TEMPLATE.format(plugin_name=plugin["name"]), encoding="utf-8")
+        created.append("scripts/gate_all.py")
 
         router_path = plugin_dir / "skills" / plugin["name"] / "SKILL.md"
         router_path.parent.mkdir(parents=True, exist_ok=True)
         router_path.write_text(_render_router(plugin, [wf]), encoding="utf-8")
         created.append(f"skills/{plugin['name']}/SKILL.md")
 
-        tests_dir = target_repo / "tests"
-        tests_dir.mkdir(parents=True, exist_ok=True)
-        pilot_scripts = [
-            step["script_path"]
-            for step in wf["steps"]
-            if step["script_gate"] and step.get("script_path")
-        ]
-        (tests_dir / f"test_{pilot_id.replace('-', '_')}.py").write_text(
-            REAL_PILOT_TEST_TEMPLATE.format(
-                plugin_name=plugin["name"],
-                pilot_id=pilot_id,
-                pilot_scripts=pilot_scripts,
-                hook_modes=hook_modes,
-            ),
-            encoding="utf-8",
-        )
-        created.append(f"tests/test_{pilot_id.replace('-', '_')}.py")
+        _write_workflow_test(target_repo, plugin["name"], wf, hook_modes, is_pilot=True, created=created)
         return [], {"mode": "pilot", "plugin": plugin["name"], "workflow": pilot_id, "created": created}, False
 
     assert add_workflow_id is not None
@@ -831,6 +1028,7 @@ def run(
 
     wf = workflows[add_workflow_id]
     _write_workflow_assets(plugin_dir, blueprint, wf, created)
+    _write_workflow_test(target_repo, plugin["name"], wf, [], is_pilot=False, created=created)
 
     existing_ids = {p.stem for p in (plugin_dir / "playbooks").glob("*.md")}
     active = [w for w in blueprint["workflows"] if w["id"] in existing_ids]

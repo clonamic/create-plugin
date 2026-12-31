@@ -30,6 +30,15 @@ NUMERIC_OR_CODE_CHECK_RE = re.compile(
     r"(?:exit\s*code|종료\s*코드|schema|스키마|count|개수|0건|0개|\b\d+\s*(?:ms|bytes|lines|%|개|건)|regex|diff\s*0|orphan|고아|broken\s*ref|끊긴\s*참조)",
     re.I,
 )
+MUTATING_STEP_RE = re.compile(
+    r"(?:\b(?:write|edit|create|scaffold|build|deploy|publish|push|install|uninstall|delete|remove|mutate|migrate|release|bump|refactor)\b|빌드|생성|수정|개편|설치|제거|배포|푸시|삭제|반영|릴리스)",
+    re.I,
+)
+BLUEPRINT_LEAK_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:claude-code|claude code|codex|grok-build|grok build|opencode|antigravity|cursor-agent|opus|sonnet|haiku|gpt-5|gpt-6|gemini-4|grok-4|AskUserQuestion|request_user_input|ask_question|invoke_subagent|spawn_agent|TaskCreate|update_steps|todowrite)(?![A-Za-z0-9_-])",
+    re.I,
+)
+MAX_STEPS_PER_PLAYBOOK = 8
 RESERVED_PREFIXES = ("claude-", "anthropic-", "cc-plugin-")
 
 
@@ -107,7 +116,39 @@ def run(blueprint_path: Path) -> tuple[list[Finding], dict[str, Any], bool]:
     pilot_count = 0
     total_steps = 0
     scripted_steps = 0
+    schema_steps = 0
+    distinct_rollbacks = 0
     skill_usage: Counter[str] = Counter()
+
+    # Check host/model/tool leakage across blueprint prose before any file is created
+    leak_targets: list[tuple[str, str]] = [("plugin.summary", data["plugin"]["summary"])]
+    if isinstance(data.get("always_on"), dict):
+        leak_targets.append(("always_on.summary", data["always_on"]["summary"]))
+        for r_idx, rule in enumerate(data["always_on"]["rules"]):
+            leak_targets.append((f"always_on.rules[{r_idx}]", rule))
+    for ag in data.get("agents", []):
+        leak_targets.append((f"agents.{ag['id']}.description", ag["description"]))
+    for usk in data.get("user_only_skills", []):
+        leak_targets.append((f"user_only_skills.{usk['id']}.description", usk["description"]))
+        leak_targets.append((f"user_only_skills.{usk['id']}.instructions", usk["instructions"]))
+    for wf in workflows:
+        leak_targets.append((f"workflows.{wf['id']}.trigger", wf["trigger"]))
+        for st in wf["steps"]:
+            leak_targets.append((f"workflows.{wf['id']}.{st['id']}.name", st["name"]))
+            leak_targets.append((f"workflows.{wf['id']}.{st['id']}.pass_condition", st["pass_condition"]))
+    for loc, txt in leak_targets:
+        m_leak = BLUEPRINT_LEAK_RE.search(txt)
+        if m_leak:
+            findings.append(
+                Finding(
+                    code="BLUEPRINT_HOST_MODEL_TOOL_LEAK",
+                    severity="error",
+                    file=str(blueprint_path),
+                    line=1,
+                    message=f"{loc} leaks host/model/tool identifier '{m_leak.group(0)}' into portable blueprint.",
+                    fix="Replace vendor/host-specific identifiers with portable neutral terminology.",
+                )
+            )
 
     for wf in workflows:
         wf_id = wf["id"]
@@ -126,9 +167,22 @@ def run(blueprint_path: Path) -> tuple[list[Finding], dict[str, Any], bool]:
         if wf["pilot"]:
             pilot_count += 1
 
+        if len(wf["steps"]) > MAX_STEPS_PER_PLAYBOOK:
+            findings.append(
+                Finding(
+                    code="OVERLOADED_PLAYBOOK",
+                    severity="error",
+                    file=str(blueprint_path),
+                    line=1,
+                    message=f"Workflow '{wf_id}' declares {len(wf['steps'])} steps (max {MAX_STEPS_PER_PLAYBOOK}).",
+                    fix="Split distinct phases into focused workflows so each playbook stays concise and verifiable.",
+                )
+            )
+
         step_ids = [s["id"] for s in wf["steps"]]
+        step_index: dict[str, int] = {}
         seen_steps: set[str] = set()
-        for s_id in step_ids:
+        for idx_s, s_id in enumerate(step_ids):
             if s_id in seen_steps:
                 findings.append(
                     Finding(
@@ -140,23 +194,56 @@ def run(blueprint_path: Path) -> tuple[list[Finding], dict[str, Any], bool]:
                         fix="Give each step inside a workflow a unique id (S1, S2, ...).",
                     )
                 )
+            else:
+                step_index[s_id] = idx_s
             seen_steps.add(s_id)
 
         valid_rollbacks = seen_steps | {"abort"}
         wf_used_skills: set[str] = set()
+        wf_steps = wf["steps"]
 
-        for step in wf["steps"]:
+        for cur_idx, step in enumerate(wf_steps):
             total_steps += 1
             sid = step["id"]
-            if step["on_fail_goto"] not in valid_rollbacks:
+            rb_target = step["on_fail_goto"]
+            if rb_target not in valid_rollbacks:
                 findings.append(
                     Finding(
                         code="INVALID_ROLLBACK_TARGET",
                         severity="error",
                         file=str(blueprint_path),
                         line=1,
-                        message=f"{wf_id}.{sid} on_fail_goto='{step['on_fail_goto']}' is not a valid step id or 'abort'.",
+                        message=f"{wf_id}.{sid} on_fail_goto='{rb_target}' is not a valid step id or 'abort'.",
                         fix=f"Set on_fail_goto to one of {sorted(valid_rollbacks)}.",
+                    )
+                )
+            elif rb_target != "abort" and step_index.get(rb_target, cur_idx) > cur_idx:
+                findings.append(
+                    Finding(
+                        code="FORWARD_ROLLBACK_CYCLE",
+                        severity="error",
+                        file=str(blueprint_path),
+                        line=1,
+                        message=f"{wf_id}.{sid} rolls back forward to later step '{rb_target}', risking infinite loops.",
+                        fix=f"Set on_fail_goto to '{sid}', an earlier step, or 'abort'.",
+                    )
+                )
+            else:
+                distinct_rollbacks += 1
+
+            has_gate_at_or_after = any(s["script_gate"] for s in wf_steps[cur_idx:])
+            if (
+                MUTATING_STEP_RE.search(f"{step['name']} {step['branch_condition']}")
+                and not has_gate_at_or_after
+            ):
+                findings.append(
+                    Finding(
+                        code="MUTATING_STEP_NO_GATE",
+                        severity="error",
+                        file=str(blueprint_path),
+                        line=1,
+                        message=f"{wf_id}.{sid} mutates state ('{step['name']}') with no deterministic script gate at or after it.",
+                        fix="Add a deterministic script gate (`script_gate: true`) to this step or a following verification step.",
                     )
                 )
 
@@ -199,17 +286,30 @@ def run(blueprint_path: Path) -> tuple[list[Finding], dict[str, Any], bool]:
                     )
 
             sch_p = step.get("schema_path")
-            if sch_p and not (sch_p.startswith("schemas/") and sch_p.endswith(".json") and ".." not in Path(sch_p).parts):
-                findings.append(
-                    Finding(
-                        code="INVALID_SCHEMA_PATH",
-                        severity="error",
-                        file=str(blueprint_path),
-                        line=1,
-                        message=f"{wf_id}.{sid} schema_path '{sch_p}' must match 'schemas/<name>.json' inside the plugin.",
-                        fix="Set schema_path to a safe relative path under schemas/ ending with .json.",
+            if sch_p:
+                schema_steps += 1
+                if not (sch_p.startswith("schemas/") and sch_p.endswith(".json") and ".." not in Path(sch_p).parts):
+                    findings.append(
+                        Finding(
+                            code="INVALID_SCHEMA_PATH",
+                            severity="error",
+                            file=str(blueprint_path),
+                            line=1,
+                            message=f"{wf_id}.{sid} schema_path '{sch_p}' must match 'schemas/<name>.json' inside the plugin.",
+                            fix="Set schema_path to a safe relative path under schemas/ ending with .json.",
+                        )
                     )
-                )
+                elif not has_gate_at_or_after:
+                    findings.append(
+                        Finding(
+                            code="SCHEMA_PRODUCER_UNVERIFIED",
+                            severity="error",
+                            file=str(blueprint_path),
+                            line=1,
+                            message=f"{wf_id}.{sid} declares schema_path '{sch_p}' without a script gate to validate it.",
+                            fix="Attach a script gate at or after this step so the schema contract is actually enforced.",
+                        )
+                    )
 
             for sk in step["skills"]:
                 norm = sk[:-3] if sk.endswith(".md") else sk
@@ -356,17 +456,32 @@ def run(blueprint_path: Path) -> tuple[list[Finding], dict[str, Any], bool]:
                 )
             )
 
+    gate_ratio = (scripted_steps / total_steps) if total_steps else 0.0
+    schema_ratio = (schema_steps / total_steps) if total_steps else 0.0
+    rb_ratio = (distinct_rollbacks / total_steps) if total_steps else 0.0
+    budgets = data["budgets"]
+    budget_pts = (
+        (5 if budgets["router_max_bytes"] <= 4096 else 0)
+        + (5 if budgets["playbook_max_lines"] <= 260 else 0)
+        + (5 if budgets["gate_p95_ms"] <= 250 else 0)
+    )
+    reuse_pts = 10 if (module_ids or principle_ids or data["merged_decisions"]) else 0
+    raw_score = round(gate_ratio * 40 + min(1.0, schema_ratio * 2.0) * 20 + rb_ratio * 15 + budget_pts + reuse_pts)
+    design_quality_score = max(0, min(100, raw_score - len(findings) * 15))
+
     metrics = {
         "plugin": plugin_name,
         "workflows": len(workflows),
         "steps": total_steps,
         "scripted_steps": scripted_steps,
+        "schema_steps": schema_steps,
         "modules": len(module_ids),
         "principles": len(principle_ids),
         "merged_decisions": len(data["merged_decisions"]),
         "hooks_count": len(data.get("hooks", {}).get("modes", [])),
         "agents_count": len(data.get("agents", [])),
         "user_only_skills_count": len(data.get("user_only_skills", [])),
+        "design_quality_score": design_quality_score,
     }
     return findings, metrics, False
 
