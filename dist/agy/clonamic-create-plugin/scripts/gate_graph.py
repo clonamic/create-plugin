@@ -9,23 +9,76 @@ Exit codes:
 
 from __future__ import annotations
 
-import argparse
-import ast
-import json
 import os
-import platform
-import re
-import shlex
-import subprocess
 import sys
-import time
-from collections import Counter
-from pathlib import Path
 
 if sys.version_info < (3, 12):
     sys.exit("gate_graph.py requires Python 3.12+.")
 
 sys.dont_write_bytecode = True
+
+
+def _fast_exec_rust_if_cli() -> None:
+    """Zero-import fast path: replace process with native Rust binary before loading ast/argparse."""
+    if __name__ != "__main__" or sys.platform == "win32":
+        return
+    argv = sys.argv[1:]
+    explicit: str | None = None
+    repo_arg: str | None = None
+    as_json = False
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--rust-bin" and i + 1 < len(argv):
+            explicit = argv[i + 1]
+            i += 2
+        elif tok.startswith("--rust-bin="):
+            explicit = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--repo" and i + 1 < len(argv):
+            repo_arg = argv[i + 1]
+            i += 2
+        elif tok.startswith("--repo="):
+            repo_arg = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--json":
+            as_json = True
+            i += 1
+        elif tok in ("-h", "--help"):
+            return
+        else:
+            return
+    candidates: list[str] = []
+    if explicit:
+        candidates.append(explicit)
+    env_bin = os.environ.get("CLONAMIC_GATE_GRAPH_BIN")
+    if env_bin:
+        candidates.append(env_bin)
+    mach = os.uname().machine.lower() if hasattr(os, "uname") else ""
+    if mach:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        plugin_root = os.path.dirname(script_dir)
+        candidates.append(os.path.join(plugin_root, "bin", f"{sys.platform}-{mach}", "clonamic-gate-graph"))
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            cmd = [cand, "--repo", repo_arg or os.getcwd()]
+            if as_json:
+                cmd.append("--json")
+            os.execv(cand, cmd)
+
+
+_fast_exec_rust_if_cli()
+
+import argparse
+import ast
+import json
+import platform
+import re
+import shlex
+import subprocess
+import time
+from collections import Counter
+from pathlib import Path
 
 from lib.md_refs import FENCE_RE, SHELL_SCRIPT_RE, extract_references
 from lib.report import Finding, build_report, emit_report, find_plugin_sources, plugin_root_from, rel_path
@@ -476,69 +529,6 @@ def _resolve_rust_bin(explicit: Path | None) -> Path | None:
     return None
 
 
-def _check_python_ast_only(plugin_dir: Path, repo: Path, findings: list[Finding]) -> None:
-    """Supplemental Python AST checks (CLI flag cross-checks and scripts/lib reachability)."""
-    ast_cache: dict[Path, ast.AST | None] = {}
-    cli_flag_cache: dict[Path, set[str]] = {}
-    pb_dir = plugin_dir / "playbooks"
-    if pb_dir.is_dir():
-        for pb in sorted(pb_dir.glob("*.md")):
-            pb_raw = pb.read_text(encoding="utf-8")
-            for script_rel, flags, lineno in _extract_shell_invocations(pb_raw):
-                script_path = (plugin_dir / script_rel).resolve()
-                if not script_path.is_file():
-                    continue
-                if script_path not in cli_flag_cache:
-                    cli_flag_cache[script_path] = _declared_cli_flags(script_path, ast_cache)
-                declared = cli_flag_cache[script_path]
-                if declared:
-                    for flag in flags:
-                        if flag not in declared:
-                            findings.append(
-                                Finding(
-                                    code="INVALID_CLI_FLAG",
-                                    severity="error",
-                                    file=rel_path(pb, repo),
-                                    line=lineno,
-                                    message=f"Playbook invokes `{script_rel}` with undeclared CLI flag `{flag}`.",
-                                    fix=f"Use a valid flag from {sorted(declared)} or add `{flag}` to {script_rel}.",
-                                )
-                            )
-
-    scripts_dir = plugin_dir / "scripts"
-    lib_dir = scripts_dir / "lib"
-    if scripts_dir.is_dir() and lib_dir.is_dir():
-        used_libs: set[str] = set()
-        for pyf in sorted(scripts_dir.glob("*.py")):
-            if pyf.name != "__init__.py":
-                used_libs |= _imported_lib_modules(pyf, ast_cache)
-        hooks_dir = plugin_dir / "hooks"
-        if hooks_dir.is_dir():
-            for hpy in sorted(hooks_dir.glob("*.py")):
-                used_libs |= _imported_lib_modules(hpy, ast_cache)
-        lib_files = {p.stem: p for p in sorted(lib_dir.glob("*.py")) if p.name != "__init__.py"}
-        queue = [name for name in used_libs if name in lib_files]
-        visited = set(queue)
-        while queue:
-            cur = queue.pop()
-            for nxt in _imported_lib_modules(lib_files[cur], ast_cache):
-                if nxt in lib_files and nxt not in visited:
-                    visited.add(nxt)
-                    queue.append(nxt)
-        for stem, lib_path in sorted(lib_files.items()):
-            if stem not in visited:
-                findings.append(
-                    Finding(
-                        code="ORPHAN_FILE",
-                        severity="error",
-                        file=rel_path(lib_path, repo),
-                        line=0,
-                        message="Library module under scripts/lib/ is never imported by any active script.",
-                        fix=f"Import `lib.{stem}` from a script or remove the unused module.",
-                    )
-                )
-
-
 def run(repo: Path, *, rust_bin: Path | None = None) -> tuple[list[Finding], dict[str, object], bool]:
     native = _resolve_rust_bin(rust_bin)
     if native is not None:
@@ -563,11 +553,8 @@ def run(repo: Path, *, rust_bin: Path | None = None) -> tuple[list[Finding], dic
                     for f in payload.get("findings", [])
                 ]
                 err_mode = proc.returncode == 2
-                if not err_mode and repo.is_dir():
-                    for plugin_dir in find_plugin_sources(repo):
-                        _check_python_ast_only(plugin_dir, repo, findings)
                 metrics = dict(payload.get("metrics", {}))
-                metrics["engine"] = "rust+python-ast"
+                metrics["engine"] = "rust"
                 return findings, metrics, err_mode
             except (json.JSONDecodeError, KeyError, TypeError):
                 pass
@@ -630,6 +617,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rust-bin", type=Path, default=None, help="Optional native Rust clonamic-gate-graph binary path")
     parser.add_argument("--json", action="store_true", help="Emit JSON conforming to gate-report.schema.json")
     args = parser.parse_args(argv)
+
+    # Zero-overhead direct process replacement when invoked as CLI with a verified native Rust binary
+    if argv is None:
+        native = _resolve_rust_bin(args.rust_bin)
+        if native is not None:
+            cmd = [str(native), "--repo", str(args.repo)]
+            if args.json:
+                cmd.append("--json")
+            if sys.platform != "win32":
+                os.execv(str(native), cmd)
+            return subprocess.run(cmd, check=False).returncode
 
     findings, metrics, err = run(args.repo, rust_bin=args.rust_bin)
     report = build_report("gate_graph", args.repo, findings, metrics, started, error_mode=err)

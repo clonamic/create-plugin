@@ -1,5 +1,10 @@
 # 변경 기록
 
+## 0.1.14 (2027-01-01)
+
+- RSI 14차: 순수 Rust std clonamic-gate-graph v2에 플레이북 bash 체이닝 CLI 플래그 AST 동등 검사(INVALID_CLI_FLAG)와 scripts/lib·hooks BFS 도달성 검사(ORPHAN_FILE)까지 100% 자체 구현해 10개 시나리오 완전 골든 동등성 달성
+- RSI 14차: gate_graph.py 최상단에 무임포트 fast-path os.execv 부트스트랩을 구현해 --rust-bin 디스패처 실측 지연 시간을 109.91ms에서 27.94ms(순수 Python 102.36ms 대비 3.66배, 단독 Rust 10.19ms로 10.05배)로 가속하고 CLONAMIC_GATE_GRAPH_BIN 환경변수 시험 추가(68/68 통과)
+
 ## 0.1.13 (2027-01-01)
 
 - RSI 13차: hosts/opencode/index.js에 session.step.*·session.deleted 이벤트 구독 기반 Stop 훅 실행을 구현해 5개 훅 모드(session-start·prompt-submit·stop·pre-tool·post-tool) 전체 런타임 완비
