@@ -50,6 +50,8 @@ python3 <plugin-root>/scripts/gate_publish.py --repo <repo> --json
 python3 <plugin-root>/scripts/gate_all.py --repo <repo> --json
 ```
 
+- Optional native acceleration: pass `--native-dir <bin-dir>` to `gate_all.py` after building binaries with `bench_rustify.py --build-native`.
+
 - Pass condition: Every built host package matches `VERSION`, marketplace entries resolve to existing directories, every installed host CLI validator exits `0`, and zero secret or unignored local/private files exist.
 - On failure (`exit 1`): Fix wrapper definitions in **S2** or repository hygiene/ignore rules in **S1**, then re-run from the modified step.
 

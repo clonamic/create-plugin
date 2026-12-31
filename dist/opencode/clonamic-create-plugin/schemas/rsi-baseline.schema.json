@@ -25,6 +25,8 @@
     "tests_passed": { "type": "integer", "minimum": 0 },
     "tests_skipped": { "type": "integer", "minimum": 0 },
     "gate_total_ms": { "type": "number", "minimum": 0 },
-    "health_score": { "type": "integer", "minimum": 0, "maximum": 100 }
+    "health_score": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "router_est_tokens": { "type": "integer", "minimum": 0 },
+    "worst_path_est_tokens": { "type": "integer", "minimum": 0 }
   }
 }

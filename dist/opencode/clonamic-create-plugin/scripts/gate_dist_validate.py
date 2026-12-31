@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -84,6 +85,7 @@ def run(repo: Path, *, dist_override: Path | None = None, skip_cli: bool = False
     dist_root = dist_override.resolve() if dist_override else repo / "dist"
     ran_validators: list[str] = []
     skipped_validators: list[str] = []
+    cli_jobs: list[tuple[str, list[str], str, str, str, str]] = []
     bundles_checked = 0
 
     for host in hosts:
@@ -351,19 +353,16 @@ def run(repo: Path, *, dist_override: Path | None = None, skip_cli: bool = False
                     )
                 elif extra_file.suffix in (".js", ".mjs") and not skip_cli:
                     if shutil.which("node"):
-                        rc, out = _run_cmd(["node", "--check", str(extra_file)], cwd=repo)
-                        ran_validators.append(f"node --check ({host_id}:{dest_rel})")
-                        if rc != 0:
-                            findings.append(
-                                Finding(
-                                    code="JS_SYNTAX_ERROR",
-                                    severity="error",
-                                    file=rel_path(extra_file, repo),
-                                    line=1,
-                                    message=f"node --check failed: {out[:240]}",
-                                    fix=f"Fix JavaScript syntax in hosts/{host['extra'][dest_rel]} and rebuild.",
-                                )
+                        cli_jobs.append(
+                            (
+                                f"node --check ({host_id}:{dest_rel})",
+                                ["node", "--check", str(extra_file)],
+                                "JS_SYNTAX_ERROR",
+                                rel_path(extra_file, repo),
+                                "node --check failed",
+                                f"Fix JavaScript syntax in hosts/{host['extra'][dest_rel]} and rebuild.",
                             )
+                        )
                     else:
                         skipped_validators.append(f"node --check ({host_id}:{dest_rel})")
 
@@ -371,20 +370,16 @@ def run(repo: Path, *, dist_override: Path | None = None, skip_cli: bool = False
             if validate_cmd and not skip_cli:
                 exe = validate_cmd[0]
                 if shutil.which(exe):
-                    full_cmd = [*validate_cmd, str(bundle)]
-                    rc, out = _run_cmd(full_cmd, cwd=repo)
-                    ran_validators.append(f"{' '.join(validate_cmd)} ({plugin_name})")
-                    if rc != 0:
-                        findings.append(
-                            Finding(
-                                code="HOST_CLI_VALIDATE_FAILED",
-                                severity="error",
-                                file=rel_path(bundle, repo),
-                                line=0,
-                                message=f"Validator '{' '.join(validate_cmd)}' exited {rc}: {out[:300]}",
-                                fix=f"Resolve the host validator errors for {host_id} and rebuild.",
-                            )
+                    cli_jobs.append(
+                        (
+                            f"{' '.join(validate_cmd)} ({plugin_name})",
+                            [*validate_cmd, str(bundle)],
+                            "HOST_CLI_VALIDATE_FAILED",
+                            rel_path(bundle, repo),
+                            f"Validator '{' '.join(validate_cmd)}'",
+                            f"Resolve the host validator errors for {host_id} and rebuild.",
                         )
+                    )
                 else:
                     skipped_validators.append(f"{' '.join(validate_cmd)} (CLI not installed)")
 
@@ -442,6 +437,28 @@ def run(repo: Path, *, dist_override: Path | None = None, skip_cli: bool = False
                                     fix="Run build_wrappers.py to synchronize marketplace versions.",
                                 )
                             )
+
+    if cli_jobs:
+        workers = min(8, len(cli_jobs))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_run_cmd, job[1], repo) for job in cli_jobs]
+            for job, fut in zip(cli_jobs, futures):
+                label, _, err_code, file_rel, prefix_msg, fix_msg = job
+                rc, out = fut.result()
+                ran_validators.append(label)
+                if rc != 0:
+                    line_no = 1 if err_code == "JS_SYNTAX_ERROR" else 0
+                    msg = f"{prefix_msg}: {out[:240]}" if err_code == "JS_SYNTAX_ERROR" else f"{prefix_msg} exited {rc}: {out[:300]}"
+                    findings.append(
+                        Finding(
+                            code=err_code,
+                            severity="error",
+                            file=file_rel,
+                            line=line_no,
+                            message=msg,
+                            fix=fix_msg,
+                        )
+                    )
 
     metrics = {
         "version": version,

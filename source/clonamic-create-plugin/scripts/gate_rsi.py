@@ -111,6 +111,8 @@ def measure_snapshot(repo: Path, *, skip_tests: bool = False) -> dict[str, Any]:
         "version": version,
         "router_bytes": int(h_m.get("router_bytes", 0)),
         "router_lines": int(h_m.get("router_lines", 0)),
+        "router_est_tokens": int(h_m.get("router_est_tokens", 0)),
+        "worst_path_est_tokens": int(h_m.get("worst_path_est_tokens", 0)),
         "avg_playbook_lines": avg_pb,
         "gate_findings": len(all_gate_errors),
         "tests_run": tests_run,
@@ -264,11 +266,15 @@ def run_compare(
             )
         )
 
+    base_worst_tok = int(base.get("worst_path_est_tokens", 0))
+    curr_worst_tok = int(curr.get("worst_path_est_tokens", 0))
     deltas = {
         "gate_findings": curr["gate_findings"] - base["gate_findings"],
         "tests_passed": curr["tests_passed"] - base["tests_passed"],
         "health_score": curr["health_score"] - base["health_score"],
         "router_bytes": curr["router_bytes"] - base["router_bytes"],
+        "router_est_tokens": int(curr.get("router_est_tokens", 0)) - int(base.get("router_est_tokens", 0)),
+        "worst_path_est_tokens": (curr_worst_tok - base_worst_tok) if base_worst_tok > 0 else 0,
         "avg_playbook_lines": round(curr["avg_playbook_lines"] - base["avg_playbook_lines"], 2),
         "gate_total_ms": round(curr["gate_total_ms"] - base["gate_total_ms"], 2),
     }
@@ -282,6 +288,8 @@ def run_compare(
         improved_signals.append("higher_health_score")
     if deltas["router_bytes"] < 0:
         improved_signals.append("smaller_router")
+    if base_worst_tok > 0 and deltas["worst_path_est_tokens"] < 0:
+        improved_signals.append("leaner_context")
     if deltas["avg_playbook_lines"] < 0:
         improved_signals.append("leaner_playbooks")
     if base["gate_total_ms"] > 0 and deltas["gate_total_ms"] <= -max(5.0, base["gate_total_ms"] * 0.05):

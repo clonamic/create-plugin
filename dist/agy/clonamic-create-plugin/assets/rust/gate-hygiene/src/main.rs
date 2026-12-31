@@ -679,6 +679,59 @@ fn scan_home_paths(raw: &str, rel: &str, findings: &mut Vec<Finding>) {
     }
 }
 
+fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut ascii_cnt = 0usize;
+    let mut non_ascii_cnt = 0usize;
+    for ch in text.chars() {
+        if (ch as u32) < 128 {
+            ascii_cnt += 1;
+        } else {
+            non_ascii_cnt += 1;
+        }
+    }
+    (ascii_cnt * 25 + non_ascii_cnt * 65 + 99) / 100
+}
+
+fn is_ref_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-')
+}
+
+fn extract_leaf_refs(raw: &str) -> BTreeSet<String> {
+    let mut refs = BTreeSet::new();
+    for (_, line) in prose_lines_without_fences(raw) {
+        let bytes = line.as_bytes();
+        let n = bytes.len();
+        let mut i = 0usize;
+        while i < n {
+            if bytes[i] == b'`' || bytes[i] == b'(' {
+                let start = i + 1;
+                let rest = &line[start..];
+                if rest.starts_with("modules/") || rest.starts_with("principles/") {
+                    let mut end = start;
+                    while end < n && is_ref_char(bytes[end]) {
+                        end += 1;
+                    }
+                    if end < n && (bytes[end] == b'`' || bytes[end] == b')') {
+                        let cand = &line[start..end];
+                        if cand.ends_with(".md")
+                            && !cand.bytes().any(|c| matches!(c, b'*' | b'<' | b'>' | b'{' | b'}'))
+                        {
+                            refs.insert(cand.to_string());
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    refs
+}
+
 fn is_router_step_heading(line: &str) -> bool {
     let t = line.trim_start();
     let hashes = t.bytes().take_while(|&b| b == b'#').count();
@@ -1359,6 +1412,8 @@ fn main() {
     let mut markdown_files = 0usize;
     let mut router_bytes = 0usize;
     let mut router_lines = 0usize;
+    let mut router_est_tokens = 0usize;
+    let mut worst_path_est_tokens = 0usize;
 
     if !repo.is_dir() {
         error_mode = true;
@@ -1566,10 +1621,16 @@ fn main() {
                     }
                 }
 
+                let mut plugin_router_tokens = 0usize;
+                let mut plugin_always_on_tokens = 0usize;
+                let mut leaf_tokens: HashMap<String, usize> = HashMap::new();
+                let mut playbook_entries: Vec<(String, usize, BTreeSet<String>)> = Vec::new();
+
                 let always_on_file = plugin_dir.join("always-on.md");
                 if always_on_file.is_file() {
                     markdown_files += 1;
                     let ao_raw = fs::read_to_string(&always_on_file).unwrap_or_default();
+                    plugin_always_on_tokens = estimate_tokens(&ao_raw);
                     let rel_ao = rel_posix_cached(&always_on_file, &repo_can, &mut canon_cache);
                     if ao_raw.trim().is_empty() {
                         findings.push(Finding {
@@ -1651,8 +1712,11 @@ fn main() {
                         if sname == plugin_dir_name {
                             let sz = raw.len();
                             let nl = raw.lines().count();
+                            let rtok = estimate_tokens(&raw);
+                            plugin_router_tokens = rtok;
                             router_bytes = router_bytes.max(sz);
                             router_lines = router_lines.max(nl);
+                            router_est_tokens = router_est_tokens.max(rtok);
                             if sz > 4096 || nl > 80 {
                                 findings.push(Finding {
                                     code: "ROUTER_BUDGET_EXCEEDED",
@@ -1728,6 +1792,14 @@ fn main() {
                             }
                         }
                         let nl = raw.lines().count();
+                        let dtok = estimate_tokens(&raw);
+                        if folder == "modules" || folder == "principles" {
+                            if let Some(fname) = md_file.file_name().and_then(|s| s.to_str()) {
+                                leaf_tokens.insert(format!("{}/{}", folder, fname), dtok);
+                            }
+                        } else if folder == "playbooks" {
+                            playbook_entries.push((rel.clone(), dtok, extract_leaf_refs(&raw)));
+                        }
                         if nl > max_lines {
                             findings.push(Finding {
                                 code: "DOC_BUDGET_EXCEEDED",
@@ -1935,6 +2007,30 @@ fn main() {
                     scan_leakage(&raw_ag, &rel_ag, &hosts_vec, &models_vec, &tools_vec, &mut findings);
                     scan_home_paths(&raw_ag, &rel_ag, &mut findings);
                 }
+
+                let base_tokens = plugin_router_tokens + plugin_always_on_tokens;
+                let mut plugin_worst = base_tokens;
+                for (pb_rel, pb_tok, refs) in playbook_entries {
+                    let ref_sum: usize = refs.iter().map(|r| leaf_tokens.get(r).copied().unwrap_or(0)).sum();
+                    let path_tok = base_tokens + pb_tok + ref_sum;
+                    if path_tok > plugin_worst {
+                        plugin_worst = path_tok;
+                    }
+                    if path_tok > 8000 {
+                        findings.push(Finding {
+                            code: "CONTEXT_BUDGET_EXCEEDED",
+                            severity: "error",
+                            file: pb_rel.clone(),
+                            line: 1,
+                            message: format!(
+                                "Worst-case session load for {} is ~{} est tokens (limit 8000).",
+                                pb_rel, path_tok
+                            ),
+                            fix: "Trim router, always-on rules, playbook, or referenced leaf docs to keep per-task context compact.".to_string(),
+                        });
+                    }
+                }
+                worst_path_est_tokens = worst_path_est_tokens.max(plugin_worst);
             }
 
             check_fake_tests(&repo, &repo_can, &mut canon_cache, &mut findings);
@@ -1969,7 +2065,7 @@ fn main() {
             ));
         }
         println!(
-            "{{\"gate\":\"gate_core_hygiene\",\"status\":\"{}\",\"exit_code\":{},\"target\":\"{}\",\"duration_ms\":{:.2},\"metrics\":{{\"engine\":\"rust\",\"plugins\":{},\"markdown_files\":{},\"router_bytes\":{},\"router_lines\":{}}},\"findings\":[{}]}}",
+            "{{\"gate\":\"gate_core_hygiene\",\"status\":\"{}\",\"exit_code\":{},\"target\":\"{}\",\"duration_ms\":{:.2},\"metrics\":{{\"engine\":\"rust\",\"plugins\":{},\"markdown_files\":{},\"router_bytes\":{},\"router_lines\":{},\"router_est_tokens\":{},\"worst_path_est_tokens\":{}}},\"findings\":[{}]}}",
             status,
             exit_code,
             escape_json(&target_str),
@@ -1978,6 +2074,8 @@ fn main() {
             markdown_files,
             router_bytes,
             router_lines,
+            router_est_tokens,
+            worst_path_est_tokens,
             f_items.join(",")
         );
     } else {

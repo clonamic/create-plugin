@@ -141,7 +141,31 @@ BUDGETS = {
     "module_max_lines": 200,
     "principle_max_lines": 120,
     "description_max_chars": 1024,
+    "worst_path_max_tokens": 8000,
 }
+
+LEAF_REF_RE = re.compile(
+    r"(?:`|\()((?:modules|principles)/[A-Za-z0-9._/-]+\.md)(?:`|\))"
+)
+
+
+def _estimate_tokens(text: str) -> int:
+    """Deterministic integer token estimator (ASCII 0.25 tok/char, non-ASCII 0.65 tok/char)."""
+    if not text:
+        return 0
+    ascii_cnt = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii_cnt = len(text) - ascii_cnt
+    return (ascii_cnt * 25 + non_ascii_cnt * 65 + 99) // 100
+
+
+def _extract_leaf_refs(raw: str) -> set[str]:
+    refs: set[str] = set()
+    for _, line in prose_lines_without_fences(raw):
+        for m in LEAF_REF_RE.finditer(line):
+            target = m.group(1)
+            if not any(ch in target for ch in ("*", "<", ">", "{", "}")):
+                refs.add(target)
+    return refs
 
 
 DEFAULT_VALID_HOOK_MODES = frozenset({"session-start", "prompt-submit", "stop", "pre-tool", "post-tool"})
@@ -286,7 +310,16 @@ def _check_plugin(
     tool_rx: re.Pattern[str],
     findings: list[Finding],
 ) -> dict[str, int]:
-    metrics = {"markdown_files": 0, "router_bytes": 0, "router_lines": 0}
+    metrics = {
+        "markdown_files": 0,
+        "router_bytes": 0,
+        "router_lines": 0,
+        "router_est_tokens": 0,
+        "worst_path_est_tokens": 0,
+    }
+    always_on_tokens = 0
+    leaf_tokens: dict[str, int] = {}
+    playbook_entries: list[tuple[str, int, set[str]]] = []
     meta_file = plugin_dir / "plugin.json"
     rel_meta = rel_path(meta_file, repo)
 
@@ -395,7 +428,9 @@ def _check_plugin(
     always_on_file = plugin_dir / "always-on.md"
     if always_on_file.is_file():
         metrics["markdown_files"] += 1
-        if not always_on_file.read_text(encoding="utf-8").strip():
+        ao_raw = always_on_file.read_text(encoding="utf-8")
+        always_on_tokens = _estimate_tokens(ao_raw)
+        if not ao_raw.strip():
             findings.append(
                 Finding(
                     code="EMPTY_ALWAYS_ON",
@@ -469,6 +504,7 @@ def _check_plugin(
                 num_lines = len(raw.replace("\r\n", "\n").splitlines())
                 metrics["router_bytes"] = size_bytes
                 metrics["router_lines"] = num_lines
+                metrics["router_est_tokens"] = _estimate_tokens(raw)
                 if size_bytes > BUDGETS["router_max_bytes"] or num_lines > BUDGETS["router_max_lines"]:
                     findings.append(
                         Finding(
@@ -545,6 +581,11 @@ def _check_plugin(
                     )
 
             num_lines = len(raw.replace("\r\n", "\n").splitlines())
+            doc_tok = _estimate_tokens(raw)
+            if folder in ("modules", "principles"):
+                leaf_tokens[f"{folder}/{md_file.name}"] = doc_tok
+            elif folder == "playbooks":
+                playbook_entries.append((rel, doc_tok, _extract_leaf_refs(raw)))
             if num_lines > max_lines:
                 findings.append(
                     Finding(
@@ -850,6 +891,25 @@ def _check_plugin(
     if always_on_file.is_file():
         _scan_home_paths(always_on_file, repo, findings)
 
+    base_tokens = metrics["router_est_tokens"] + always_on_tokens
+    worst_tokens = base_tokens
+    for pb_rel, pb_tok, refs in playbook_entries:
+        path_tok = base_tokens + pb_tok + sum(leaf_tokens.get(r, 0) for r in refs)
+        if path_tok > worst_tokens:
+            worst_tokens = path_tok
+        if path_tok > BUDGETS["worst_path_max_tokens"]:
+            findings.append(
+                Finding(
+                    code="CONTEXT_BUDGET_EXCEEDED",
+                    severity="error",
+                    file=pb_rel,
+                    line=1,
+                    message=f"Worst-case session load for {pb_rel} is ~{path_tok} est tokens (limit {BUDGETS['worst_path_max_tokens']}).",
+                    fix="Trim router, always-on rules, playbook, or referenced leaf docs to keep per-task context compact.",
+                )
+            )
+    metrics["worst_path_est_tokens"] = worst_tokens
+
     return metrics
 
 
@@ -995,12 +1055,16 @@ def run(repo: Path, *, rust_bin: Path | None = None) -> tuple[list[Finding], dic
         "markdown_files": 0,
         "router_bytes": 0,
         "router_lines": 0,
+        "router_est_tokens": 0,
+        "worst_path_est_tokens": 0,
     }
     for plugin_dir in sources:
         sub = _check_plugin(plugin_dir, repo, host_rx, model_rx, tool_rx, findings)
         totals["markdown_files"] = int(totals["markdown_files"]) + sub["markdown_files"]
         totals["router_bytes"] = max(int(totals["router_bytes"]), sub["router_bytes"])
         totals["router_lines"] = max(int(totals["router_lines"]), sub["router_lines"])
+        totals["router_est_tokens"] = max(int(totals["router_est_tokens"]), sub["router_est_tokens"])
+        totals["worst_path_est_tokens"] = max(int(totals["worst_path_est_tokens"]), sub["worst_path_est_tokens"])
     _check_fake_tests(repo, findings)
     return findings, totals, False
 

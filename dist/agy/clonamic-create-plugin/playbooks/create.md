@@ -11,7 +11,7 @@ Treat every plugin as a standalone service with explicit failure recovery, resou
 ## S1. 요구사항 분해와 설계표 JSON 작성
 
 - Trigger: Request to build a new plugin from scratch.
-- Modules and principles: `modules/blueprint-authoring.md`, `principles/split-by-trigger-and-reuse.md`, `principles/code-over-prose-gates.md`, `principles/measure-before-rust.md`.
+- Modules and principles: `modules/blueprint-authoring.md`, `principles/split-by-trigger-and-reuse.md`, `principles/code-over-prose-gates.md`.
 - Schema: `schemas/blueprint.schema.json`.
 - Gate command:
 
@@ -33,7 +33,7 @@ python3 <plugin-root>/scripts/gate_blueprint.py --blueprint <blueprint.json> --j
 ## S3. 파일럿 워크플로 1개 구현과 실전 검증
 
 - Trigger: **S2** approved.
-- Modules and principles: `modules/pilot-verification.md`, `modules/gate-contract.md`, `principles/shallow-reference-depth.md`.
+- Modules and principles: `modules/pilot-verification.md`, `modules/gate-contract.md`.
 - Gate commands:
 
 ```bash
@@ -63,7 +63,7 @@ python3 <plugin-root>/scripts/gate_graph.py --repo <repo> --json
 ## S5. 전체 래퍼 빌드와 최종 검증
 
 - Trigger: 100% of blueprint workflows implemented and **S4** green.
-- Modules and principles: `modules/host-wrapper-spec.md`.
+- Modules and principles: `modules/gate-contract.md`.
 - Gate commands:
 
 ```bash
@@ -71,6 +71,7 @@ python3 <plugin-root>/scripts/build_wrappers.py --repo <repo> --json
 python3 <plugin-root>/scripts/build_wrappers.py --repo <repo> --check --json
 python3 <plugin-root>/scripts/gate_dist_validate.py --repo <repo> --json
 python3 <plugin-root>/scripts/gate_publish.py --repo <repo> --json
+python3 <plugin-root>/scripts/gate_all.py --repo <repo> --json
 ```
 
 - Pass condition: All configured host bundles build cleanly with zero drift, installed host validators pass, and publish hygiene exits `0`.

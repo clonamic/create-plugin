@@ -10,7 +10,7 @@ Upgrade a gate from Python 3.12+ to Rust only after measured p95 latency justifi
 
 ## Rust 브리지와 배포 전략 (플레이북 통합 절차)
 
-- Prefer zero-dependency Rust `std` crates so offline builds finish in under two seconds without external registry fetches (see the bundled reference crate `assets/rust/gate-graph/Cargo.toml`).
+- Prefer zero-dependency Rust `std` crates so offline builds finish in under four seconds without external registry fetches (see the bundled reference crates `assets/rust/gate-graph/Cargo.toml` and `assets/rust/gate-hygiene/Cargo.toml`).
 - Place compiled per-platform binaries under `bin/<os>-<arch>/<gate-name>` (or fetch them via release artifacts) rather than checking large multi-platform binaries indiscriminately into git.
 - Route execution through a thin Python dispatcher: execute the matching platform binary when present and executable, otherwise run the Python 3.12+ reference implementation with identical arguments.
 
@@ -38,6 +38,7 @@ python3 <plugin-root>/scripts/bench_rustify.py --measure --cmd "<python-gate-com
 python3 <plugin-root>/scripts/bench_rustify.py --scaffold --name <gate-name> --out <crate-dir> --json
 cargo build --release --manifest-path <crate-dir>/Cargo.toml
 python3 <plugin-root>/scripts/bench_rustify.py --verify --python-cmd "<python-cmd>" --rust-cmd "<rust-bin-cmd>" --runs 10 --json
+python3 <plugin-root>/scripts/bench_rustify.py --build-native --repo <repo> --runs 5 --json
 ```
 
 - Pass condition: `cargo build --release` exits `0`, `--verify` exits `0` with `exit_code_parity: true`, `output_parity: true`, and `speedup_ratio > 1.0`.
