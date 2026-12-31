@@ -10,6 +10,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import sys
@@ -27,6 +28,7 @@ from lib.report import Finding, build_report, emit_report, find_plugin_sources, 
 NAME_RE = re.compile(r"^[a-z0-9-]+$")
 RESERVED_PREFIXES = ("claude-", "anthropic-", "cc-plugin-")
 ROUTER_STEP_RE = re.compile(r"^\s*#{2,3}\s+S\d+\b")
+PLAYBOOK_STEP_HEADING_RE = re.compile(r"^##\s+(S\d+)\b.*$")
 
 DEFAULT_FORBIDDEN_HOSTS = (
     "claude-code",
@@ -395,30 +397,153 @@ def _check_plugin(
                 )
 
             if expected_kind == "playbook":
-                if "On failure" not in raw and "실패" not in raw:
-                    findings.append(
-                        Finding(
-                            code="MISSING_FAILURE_PATH",
-                            severity="error",
-                            file=rel,
-                            line=1,
-                            message="Playbook does not declare an explicit failure/rollback path (`On failure`).",
-                            fix="Add an `On failure` rollback rule to every step.",
+                lines_list = raw.replace("\r\n", "\n").splitlines()
+                step_bounds: list[tuple[str, int, int]] = []
+                for idx, line in enumerate(lines_list):
+                    m_step = PLAYBOOK_STEP_HEADING_RE.match(line)
+                    if m_step:
+                        if step_bounds:
+                            prev_id, prev_start, _ = step_bounds[-1]
+                            step_bounds[-1] = (prev_id, prev_start, idx)
+                        step_bounds.append((m_step.group(1), idx, len(lines_list)))
+                    elif line.startswith("## ") and step_bounds:
+                        prev_id, prev_start, prev_end = step_bounds[-1]
+                        if prev_end == len(lines_list):
+                            step_bounds[-1] = (prev_id, prev_start, idx)
+
+                if not step_bounds:
+                    if "On failure" not in raw and "실패" not in raw:
+                        findings.append(
+                            Finding(
+                                code="MISSING_FAILURE_PATH",
+                                severity="error",
+                                file=rel,
+                                line=1,
+                                message="Playbook does not declare an explicit failure/rollback path (`On failure`).",
+                                fix="Add an `On failure` rollback rule to every step.",
+                            )
                         )
-                    )
-                if "Pass condition" not in raw and "통과 조건" not in raw:
-                    findings.append(
-                        Finding(
-                            code="MISSING_PASS_CONDITION",
-                            severity="error",
-                            file=rel,
-                            line=1,
-                            message="Playbook does not declare explicit step pass conditions.",
-                            fix="Add a `Pass condition` line to every step.",
+                    if "Pass condition" not in raw and "통과 조건" not in raw:
+                        findings.append(
+                            Finding(
+                                code="MISSING_PASS_CONDITION",
+                                severity="error",
+                                file=rel,
+                                line=1,
+                                message="Playbook does not declare explicit step pass conditions.",
+                                fix="Add a `Pass condition` line to every step.",
+                            )
                         )
-                    )
+                else:
+                    for sid, start_i, end_i in step_bounds:
+                        block = "\n".join(lines_list[start_i:end_i])
+                        if "Pass condition" not in block and "통과 조건" not in block:
+                            findings.append(
+                                Finding(
+                                    code="STEP_MISSING_PASS_CONDITION",
+                                    severity="error",
+                                    file=rel,
+                                    line=start_i + 1,
+                                    message=f"Playbook step {sid} is missing an explicit `Pass condition`.",
+                                    fix=f"Add `- Pass condition: ...` inside section {sid}.",
+                                )
+                            )
+                        if "On failure" not in block and "실패" not in block:
+                            findings.append(
+                                Finding(
+                                    code="STEP_MISSING_FAILURE_PATH",
+                                    severity="error",
+                                    file=rel,
+                                    line=start_i + 1,
+                                    message=f"Playbook step {sid} is missing an explicit `On failure` rollback rule.",
+                                    fix=f"Add `- On failure: ...` inside section {sid}.",
+                                )
+                            )
 
             _scan_leakage(md_file, repo, host_rx, model_rx, tool_rx, findings)
+
+    # Validate schemas/*.json syntax and required meta keys
+    schemas_dir = plugin_dir / "schemas"
+    if schemas_dir.is_dir():
+        for sf in sorted(schemas_dir.glob("*.json")):
+            rel_s = rel_path(sf, repo)
+            try:
+                sdata = json.loads(sf.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                findings.append(
+                    Finding(
+                        code="INVALID_SCHEMA_JSON",
+                        severity="error",
+                        file=rel_s,
+                        line=exc.lineno,
+                        message=f"Invalid JSON in schema: {exc.msg}",
+                        fix=f"Fix JSON syntax in {rel_s}.",
+                    )
+                )
+                continue
+            if not isinstance(sdata, dict) or "type" not in sdata:
+                findings.append(
+                    Finding(
+                        code="SCHEMA_MISSING_META",
+                        severity="error",
+                        file=rel_s,
+                        line=1,
+                        message="Schema JSON must be an object declaring at least 'type'.",
+                        fix=f"Add top-level 'type' and '$schema' fields to {rel_s}.",
+                    )
+                )
+
+    # Validate scripts/**/*.py syntax and Python 3.12+ standard-library-only imports
+    scripts_dir = plugin_dir / "scripts"
+    if scripts_dir.is_dir():
+        local_mods = {"lib"} | {p.stem for p in scripts_dir.glob("*.py")}
+        if (scripts_dir / "lib").is_dir():
+            local_mods |= {p.stem for p in (scripts_dir / "lib").glob("*.py")}
+        stdlib = sys.stdlib_module_names | {"__future__"}
+        for pyf in sorted(scripts_dir.rglob("*.py")):
+            rel_p = rel_path(pyf, repo)
+            try:
+                tree = ast.parse(pyf.read_text(encoding="utf-8"), filename=rel_p)
+            except SyntaxError as exc:
+                findings.append(
+                    Finding(
+                        code="PYTHON_SYNTAX_ERROR",
+                        severity="error",
+                        file=rel_p,
+                        line=exc.lineno or 1,
+                        message=f"Python syntax error: {exc.msg}",
+                        fix=f"Fix Python syntax in {rel_p}:{exc.lineno or 1}.",
+                    )
+                )
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        if top not in stdlib and top not in local_mods:
+                            findings.append(
+                                Finding(
+                                    code="NON_STDLIB_IMPORT",
+                                    severity="error",
+                                    file=rel_p,
+                                    line=node.lineno,
+                                    message=f"Third-party import '{top}' violates zero-dependency Python 3.12+ stdlib contract.",
+                                    fix="Replace with Python standard library or move behind an explicit external runtime.",
+                                )
+                            )
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top = node.module.split(".", 1)[0]
+                    if top not in stdlib and top not in local_mods:
+                        findings.append(
+                            Finding(
+                                code="NON_STDLIB_IMPORT",
+                                severity="error",
+                                file=rel_p,
+                                line=node.lineno,
+                                message=f"Third-party import '{top}' violates zero-dependency Python 3.12+ stdlib contract.",
+                                fix="Replace with Python standard library or move behind an explicit external runtime.",
+                            )
+                        )
 
     return metrics
 

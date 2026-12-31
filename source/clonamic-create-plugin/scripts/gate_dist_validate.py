@@ -179,6 +179,25 @@ def run(repo: Path, *, dist_override: Path | None = None, skip_cli: bool = False
                     )
                 )
 
+            assets_hosts = src / "assets" / "hosts"
+            if assets_hosts.is_dir() and host_id == hosts[0]["host"]:
+                for root_hf in sorted(hosts_dir.rglob("*")):
+                    if not root_hf.is_file() or root_hf.name == ".DS_Store":
+                        continue
+                    rel_h = root_hf.relative_to(hosts_dir)
+                    asset_hf = assets_hosts / rel_h
+                    if not asset_hf.is_file() or asset_hf.read_bytes() != root_hf.read_bytes():
+                        findings.append(
+                            Finding(
+                                code="ASSETS_HOST_DRIFT",
+                                severity="error",
+                                file=rel_path(asset_hf, repo),
+                                line=0,
+                                message=f"Scaffold host template 'assets/hosts/{rel_h.as_posix()}' drifted from root hosts/.",
+                                fix=f"Sync hosts/{rel_h.as_posix()} into {rel_path(asset_hf, repo)} and rebuild.",
+                            )
+                        )
+
             for dest_rel in host.get("extra", {}):
                 extra_file = bundle / dest_rel
                 if not extra_file.is_file():

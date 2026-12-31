@@ -1,5 +1,10 @@
 # 변경 기록
 
+## 0.1.2 (2026-12-31)
+
+- RSI 2차: gate_core_hygiene.py에 Python AST 문법·표준 라이브러리 전용 import 검사(NON_STDLIB_IMPORT), schemas/*.json 유효성 검사, 플레이북 단계별(S1..Sn) 개별 통과·실패 복구 경로 강제를 추가
+- RSI 2차: gate_dist_validate.py에 루트 hosts/와 스캐폴딩 자산 assets/hosts/ 간 드리프트 차단 검사(ASSETS_HOST_DRIFT)와 변이 시험 4건 추가
+
 ## 0.1.1 (2026-12-31)
 
 - RSI 1차: audit_plugin.py가 CHANGELOG.md·docs/·internal/에서 호스트·모델 누출 오탐을 내던 문제를 수정해 실전 코퍼스 오탐 174건 제거
