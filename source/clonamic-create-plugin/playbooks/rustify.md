@@ -10,7 +10,7 @@ Upgrade a gate from Python 3.12+ to Rust only after measured p95 latency justifi
 
 ## Rust 브리지와 배포 전략 (플레이북 통합 절차)
 
-- Prefer zero-dependency Rust `std` crates so offline builds finish in under a second without external registry fetches.
+- Prefer zero-dependency Rust `std` crates so offline builds finish in under two seconds without external registry fetches (see the bundled reference crate `assets/rust/gate-graph/Cargo.toml`).
 - Place compiled per-platform binaries under `bin/<os>-<arch>/<gate-name>` (or fetch them via release artifacts) rather than checking large multi-platform binaries indiscriminately into git.
 - Route execution through a thin Python dispatcher: execute the matching platform binary when present and executable, otherwise run the Python 3.12+ reference implementation with identical arguments.
 

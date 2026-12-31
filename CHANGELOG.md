@@ -1,5 +1,10 @@
 # 변경 기록
 
+## 0.1.8 (2026-12-31)
+
+- RSI 8차: 외부 크레이트 0개의 순수 Rust std 기반 clonamic-gate-graph 네이티브 엔진(assets/rust/gate-graph)을 구현해 Python 대비 13.18배 속도 향상(p95 119.66ms -> 9.08ms)을 실측 증명
+- RSI 8차: 정상·끊긴 참조·고아·깊이 초과·단일 사용 모듈·없는 저장소(exit 2) 6개 시나리오에서 Python과 Rust의 100% 골든 출력·종료 코드 동등성 시험 추가(54/54 통과)
+
 ## 0.1.7 (2026-12-31)
 
 - RSI 7차: hosts/*.json과 build_wrappers.py·gate_dist_validate.py를 확장해 hooks·always-on.md 상시규칙(24KB 상한 검증)·agents/*.md(Codex 자동 제외)·user-only 스킬의 5개 환경 자동 래퍼 빌드·검증을 완성
