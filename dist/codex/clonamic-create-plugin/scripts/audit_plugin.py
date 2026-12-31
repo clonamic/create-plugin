@@ -247,14 +247,181 @@ def run(repo: Path) -> tuple[list[Finding], dict[str, Any], bool]:
     return findings, metrics, False
 
 
+def _slugify(raw: str) -> str:
+    slug = re.sub(r"[^a-z0-9-]+", "-", raw.lower()).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug)
+    for bad in ("claude-", "anthropic-", "cc-plugin-"):
+        if slug.startswith(bad):
+            slug = "plugin-" + slug[len(bad) :]
+    return slug or "migrated-plugin"
+
+
+def synthesize_migration_blueprint(repo: Path, findings: list[Finding]) -> dict[str, Any]:
+    """Generate a gate_blueprint-valid migration blueprint draft from an audited repository."""
+    name = _slugify(repo.resolve().name)
+    summary = f"Structured multi-host migration of {name} with deterministic gate verification."
+    version = "0.1.0"
+    author = "Clonamic"
+
+    for rel in ("plugin.json", *LEGACY_MANIFEST_DIRS):
+        mf = repo / rel
+        if mf.is_file():
+            try:
+                mdata = json.loads(mf.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                continue
+            if isinstance(mdata.get("name"), str) and mdata["name"].strip():
+                name = _slugify(mdata["name"])
+            if isinstance(mdata.get("description"), str) and len(mdata["description"].strip()) >= 10:
+                summary = mdata["description"].strip()
+            if isinstance(mdata.get("version"), str) and re.match(r"^\d+\.\d+\.\d+$", mdata["version"].strip()):
+                version = mdata["version"].strip()
+            auth = mdata.get("author")
+            if isinstance(auth, dict) and isinstance(auth.get("name"), str) and auth["name"].strip():
+                author = auth["name"].strip()
+            elif isinstance(auth, str) and auth.strip():
+                author = auth.strip()
+            break
+
+    # Discover existing skill directories as candidate workflows
+    discovered_skills: list[str] = []
+    if (repo / "skills").is_dir():
+        for sk in sorted((repo / "skills").glob("*/SKILL.md")):
+            sid = _slugify(sk.parent.name)
+            if sid not in discovered_skills and sid != "verify":
+                discovered_skills.append(sid)
+
+    workflows: list[dict[str, Any]] = [
+        {
+            "id": "verify",
+            "title": "코어 정합성과 래퍼 검증",
+            "trigger": "Verify plugin graph integrity, core hygiene, and multi-host wrappers.",
+            "pilot": True,
+            "steps": [
+                {
+                    "id": "S1",
+                    "name": "정적 무결성 게이트",
+                    "branch_condition": "Always run first on every source edit",
+                    "skills": ["modules/verification-contract", "principles/code-over-prose"],
+                    "pass_condition": "gate_core_check.py exits 0 with zero findings",
+                    "on_fail_goto": "S1",
+                    "script_gate": True,
+                    "script_path": "scripts/gate_core_check.py",
+                    "schema_path": "schemas/gate-report.schema.json",
+                }
+            ],
+        }
+    ]
+
+    if discovered_skills:
+        for sid in discovered_skills[:5]:
+            workflows.append(
+                {
+                    "id": sid,
+                    "title": f"{sid} 워크플로 이관",
+                    "trigger": f"Handle migrated {sid} requests through deterministic step gates.",
+                    "pilot": False,
+                    "steps": [
+                        {
+                            "id": "S1",
+                            "name": "사전 조건 검증",
+                            "branch_condition": f"On {sid} request",
+                            "skills": ["modules/verification-contract", "principles/code-over-prose"],
+                            "pass_condition": f"gate_{sid.replace('-', '_')}.py exits 0",
+                            "on_fail_goto": "abort",
+                            "script_gate": True,
+                            "script_path": f"scripts/gate_{sid.replace('-', '_')}.py",
+                        }
+                    ],
+                }
+            )
+    else:
+        workflows.append(
+            {
+                "id": "primary",
+                "title": "핵심 작업 실행",
+                "trigger": f"Execute primary migrated tasks for {name}.",
+                "pilot": False,
+                "steps": [
+                    {
+                        "id": "S1",
+                        "name": "작업 전후 게이트",
+                        "branch_condition": "On primary workflow invocation",
+                        "skills": ["modules/verification-contract", "principles/code-over-prose"],
+                        "pass_condition": "gate_primary.py exits 0",
+                        "on_fail_goto": "abort",
+                        "script_gate": True,
+                        "script_path": "scripts/gate_primary.py",
+                    }
+                ],
+            }
+        )
+
+    blueprint: dict[str, Any] = {
+        "plugin": {
+            "name": name,
+            "summary": summary,
+            "version": version,
+            "author": author,
+            "license": "MIT",
+            "keywords": ["migrated", "plugin"],
+        },
+        "budgets": {
+            "router_max_bytes": 4096,
+            "playbook_max_lines": 200,
+            "gate_p95_ms": 200,
+        },
+        "workflows": workflows,
+        "modules": [
+            {
+                "id": "verification-contract",
+                "title": "공통 검증 계약",
+                "when": "Shared deterministic verification rules across all migrated workflows.",
+            }
+        ],
+        "principles": [
+            {
+                "id": "code-over-prose",
+                "title": "글보다 코드 게이트",
+                "when": "Converting legacy prose checks into deterministic script exit codes.",
+            }
+        ],
+        "merged_decisions": [
+            {
+                "target": "audit-synthesized-baseline",
+                "reason": f"Auto-synthesized from {len(findings)} audit finding(s); refine workflows before pilot sign-off.",
+            }
+        ],
+    }
+
+    if (repo / "hooks" / "hooks.json").is_file() or (repo / "hooks.json").is_file():
+        blueprint["hooks"] = {
+            "modes": ["session-start", "stop"],
+            "purpose": "Preserve legacy lifecycle hook behavior across all supported hosts.",
+        }
+    if (repo / "always-on.md").is_file() or (repo / "rules" / "AGENTS.md").is_file():
+        blueprint["always_on"] = {
+            "summary": f"{name} Always-On Rules",
+            "rules": ["Follow migrated workflow playbooks and deterministic gate results."],
+            "max_bytes": 24000,
+        }
+    return blueprint
+
+
 def main(argv: list[str] | None = None) -> int:
     started = time.perf_counter()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="Target plugin repository root")
+    parser.add_argument("--emit-blueprint", type=Path, default=None, help="Write a synthesized migration blueprint JSON")
     parser.add_argument("--json", action="store_true", help="Emit JSON conforming to gate-report.schema.json")
     args = parser.parse_args(argv)
 
     findings, metrics, err = run(args.repo)
+    if args.emit_blueprint is not None and not err:
+        bp = synthesize_migration_blueprint(args.repo, findings)
+        args.emit_blueprint.parent.mkdir(parents=True, exist_ok=True)
+        args.emit_blueprint.write_text(json.dumps(bp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        metrics["emitted_blueprint"] = str(args.emit_blueprint)
     report = build_report("audit_plugin", args.repo, findings, metrics, started, error_mode=err)
     schema = plugin_root_from(__file__) / "schemas" / "gate-report.schema.json"
     return emit_report(report, as_json=args.json, schema_path=schema)

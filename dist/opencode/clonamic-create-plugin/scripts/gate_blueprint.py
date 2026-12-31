@@ -162,7 +162,8 @@ def run(blueprint_path: Path) -> tuple[list[Finding], dict[str, Any], bool]:
 
             if step["script_gate"]:
                 scripted_steps += 1
-                if not step.get("script_path"):
+                sp = step.get("script_path")
+                if not sp:
                     findings.append(
                         Finding(
                             code="MISSING_SCRIPT_PATH",
@@ -171,6 +172,17 @@ def run(blueprint_path: Path) -> tuple[list[Finding], dict[str, Any], bool]:
                             line=1,
                             message=f"{wf_id}.{sid} sets script_gate=true without script_path.",
                             fix="Declare script_path (e.g., 'scripts/gate_xxx.py') for every scripted gate.",
+                        )
+                    )
+                elif not (sp.startswith("scripts/") and sp.endswith(".py") and ".." not in Path(sp).parts):
+                    findings.append(
+                        Finding(
+                            code="INVALID_SCRIPT_PATH",
+                            severity="error",
+                            file=str(blueprint_path),
+                            line=1,
+                            message=f"{wf_id}.{sid} script_path '{sp}' must match 'scripts/<name>.py' inside the plugin.",
+                            fix="Set script_path to a safe relative path under scripts/ ending with .py.",
                         )
                     )
             else:
@@ -185,6 +197,19 @@ def run(blueprint_path: Path) -> tuple[list[Finding], dict[str, Any], bool]:
                             fix="Convert this numeric/schema/code check into a script gate (`script_gate: true` + `script_path`).",
                         )
                     )
+
+            sch_p = step.get("schema_path")
+            if sch_p and not (sch_p.startswith("schemas/") and sch_p.endswith(".json") and ".." not in Path(sch_p).parts):
+                findings.append(
+                    Finding(
+                        code="INVALID_SCHEMA_PATH",
+                        severity="error",
+                        file=str(blueprint_path),
+                        line=1,
+                        message=f"{wf_id}.{sid} schema_path '{sch_p}' must match 'schemas/<name>.json' inside the plugin.",
+                        fix="Set schema_path to a safe relative path under schemas/ ending with .json.",
+                    )
+                )
 
             for sk in step["skills"]:
                 norm = sk[:-3] if sk.endswith(".md") else sk
@@ -270,6 +295,67 @@ def run(blueprint_path: Path) -> tuple[list[Finding], dict[str, Any], bool]:
                 )
             )
 
+    seen_agents: set[str] = set()
+    for ag in data.get("agents", []):
+        aid = ag["id"]
+        if aid in seen_agents:
+            findings.append(
+                Finding(
+                    code="DUPLICATE_AGENT_ID",
+                    severity="error",
+                    file=str(blueprint_path),
+                    line=1,
+                    message=f"Duplicate agent id '{aid}' in blueprint.agents.",
+                    fix="Assign a unique kebab-case id to every subagent.",
+                )
+            )
+        seen_agents.add(aid)
+
+    seen_user_skills: set[str] = set()
+    for usk in data.get("user_only_skills", []):
+        uid = usk["id"]
+        if uid == plugin_name:
+            findings.append(
+                Finding(
+                    code="SKILL_ID_CONFLICT",
+                    severity="error",
+                    file=str(blueprint_path),
+                    line=1,
+                    message=f"user_only_skills id '{uid}' conflicts with the router skill name '{plugin_name}'.",
+                    fix="Choose a distinct kebab-case id for each user-only slash command skill.",
+                )
+            )
+        if uid in seen_user_skills:
+            findings.append(
+                Finding(
+                    code="DUPLICATE_USER_SKILL_ID",
+                    severity="error",
+                    file=str(blueprint_path),
+                    line=1,
+                    message=f"Duplicate user-only skill id '{uid}'.",
+                    fix="Assign a unique id to every user_only_skills entry.",
+                )
+            )
+        seen_user_skills.add(uid)
+
+    always_on = data.get("always_on")
+    if isinstance(always_on, dict):
+        cap = int(always_on.get("max_bytes", 24000))
+        rendered_len = len(
+            ("# " + always_on["summary"] + "\n\n" + "\n".join(f"- {r}" for r in always_on["rules"]) + "\n").encode("utf-8")
+        )
+        if rendered_len > cap:
+            findings.append(
+                Finding(
+                    code="ALWAYS_ON_EXCEEDS_CAP",
+                    severity="error",
+                    file=str(blueprint_path),
+                    line=1,
+                    message=f"Rendered always_on rules ({rendered_len}B) exceed declared cap ({cap}B).",
+                    fix="Trim always_on.rules so the rendered always-on.md stays within cap.",
+                )
+            )
+
     metrics = {
         "plugin": plugin_name,
         "workflows": len(workflows),
@@ -278,6 +364,9 @@ def run(blueprint_path: Path) -> tuple[list[Finding], dict[str, Any], bool]:
         "modules": len(module_ids),
         "principles": len(principle_ids),
         "merged_decisions": len(data["merged_decisions"]),
+        "hooks_count": len(data.get("hooks", {}).get("modes", [])),
+        "agents_count": len(data.get("agents", [])),
+        "user_only_skills_count": len(data.get("user_only_skills", [])),
     }
     return findings, metrics, False
 

@@ -189,7 +189,60 @@ if __name__ == "__main__":
     sys.exit(main())
 '''
 
-REAL_PILOT_TEST_TEMPLATE = '''"""Executable contract and mutation tests for {plugin_name} ({pilot_id})."""
+HOOK_RUNNER_TEMPLATE = '''#!/usr/bin/env python3
+"""Host-portable lifecycle hook runner for {plugin_name}.
+
+Purpose: {purpose}
+Supported modes: {modes_csv}
+Exit codes: 0 (ok), 2 (invalid usage or unsupported mode).
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+
+if sys.version_info < (3, 12):
+    sys.exit("hooks/hook.py requires Python 3.12+.")
+
+sys.dont_write_bytecode = True
+
+SUPPORTED_MODES = frozenset({modes_repr})
+
+
+def handle(mode: str, payload: dict[str, object]) -> dict[str, object]:
+    session_id = str(payload.get("session_id", ""))
+    return {{
+        "plugin": {plugin_name!r},
+        "mode": mode,
+        "session_id": session_id,
+        "ok": True,
+    }}
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if not args or args[0] not in SUPPORTED_MODES:
+        print(json.dumps({{"ok": False, "error": "unsupported hook mode", "supported": sorted(SUPPORTED_MODES)}}))
+        return 2
+    mode = args[0]
+    raw = sys.stdin.read().strip() if not sys.stdin.isatty() else ""
+    try:
+        payload = json.loads(raw) if raw else {{}}
+        if not isinstance(payload, dict):
+            payload = {{}}
+    except json.JSONDecodeError:
+        payload = {{}}
+    result = handle(mode, payload)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+REAL_PILOT_TEST_TEMPLATE = '''"""Executable contract, hook, and mutation tests for {plugin_name} ({pilot_id})."""
 
 from __future__ import annotations
 
@@ -201,15 +254,16 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-SCRIPTS = REPO / "source" / "{plugin_name}" / "scripts"
+PLUGIN_DIR = REPO / "source" / "{plugin_name}"
 PILOT_SCRIPTS = {pilot_scripts!r}
+HOOK_MODES = {hook_modes!r}
 
 
 class PilotContractTests(unittest.TestCase):
     def test_pilot_gates_pass_clean_repo(self) -> None:
         for rel in PILOT_SCRIPTS:
             proc = subprocess.run(
-                [sys.executable, str(REPO / "source" / "{plugin_name}" / rel), "--repo", str(REPO), "--json"],
+                [sys.executable, str(PLUGIN_DIR / rel), "--repo", str(REPO), "--json"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -222,7 +276,7 @@ class PilotContractTests(unittest.TestCase):
     def test_pilot_gates_fail_empty_repo_and_error_missing_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             for rel in PILOT_SCRIPTS:
-                script = REPO / "source" / "{plugin_name}" / rel
+                script = PLUGIN_DIR / rel
                 empty = subprocess.run(
                     [sys.executable, str(script), "--repo", tmp, "--json"],
                     capture_output=True,
@@ -237,6 +291,33 @@ class PilotContractTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(missing.returncode, 2, missing.stdout + missing.stderr)
+
+    def test_declared_hook_runner_handles_all_modes_and_rejects_unknown(self) -> None:
+        if not HOOK_MODES:
+            self.assertTrue((PLUGIN_DIR / "plugin.json").is_file())
+            return
+        runner = PLUGIN_DIR / "hooks" / "hook.py"
+        self.assertTrue(runner.is_file())
+        for mode in HOOK_MODES:
+            proc = subprocess.run(
+                [sys.executable, str(runner), mode],
+                input=json.dumps({{"session_id": "pilot-test"}}),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            data = json.loads(proc.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["mode"], mode)
+        bad = subprocess.run(
+            [sys.executable, str(runner), "unknown-mode"],
+            input="{{}}",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(bad.returncode, 2)
 
 
 if __name__ == "__main__":
@@ -326,6 +407,15 @@ def _write_workflow_assets(
     mod_map = {m["id"]: m for m in blueprint["modules"]}
     pr_map = {p["id"]: p for p in blueprint["principles"]}
 
+    def _callers_for(ref_key: str) -> list[str]:
+        hits: list[str] = []
+        for w in blueprint["workflows"]:
+            for st in w["steps"]:
+                normed = [s[:-3] if s.endswith(".md") else s for s in st["skills"]]
+                if ref_key in normed:
+                    hits.append(f"`{w['id']}.{st['id']}` ({st['name']})")
+        return hits
+
     for step in wf["steps"]:
         for sk in step["skills"]:
             norm = sk[:-3] if sk.endswith(".md") else sk
@@ -335,9 +425,19 @@ def _write_workflow_assets(
                 dest = plugin_dir / "modules" / f"{mid}.md"
                 if not dest.exists():
                     dest.parent.mkdir(parents=True, exist_ok=True)
+                    callers = ", ".join(_callers_for(norm)) or f"`{wf['id']}.{step['id']}`"
                     dest.write_text(
-                        f"---\nname: {m['title']}\nkind: module\nwhen: {m['when']}\n---\n\n# {m['title']}\n\n"
-                        "Define the reusable procedure here and return to the calling playbook step.\n",
+                        f"---\nname: {m['title']}\nkind: module\nwhen: {m['when']}\n---\n\n"
+                        f"# {m['title']}\n\n"
+                        f"Shared leaf procedure invoked by: {callers}.\n\n"
+                        "## 입출력 계약\n\n"
+                        "- **Inputs**: Validated state and file paths supplied by the calling playbook step.\n"
+                        "- **Outputs**: Deterministic verification or artifact update ready for the step's pass condition.\n\n"
+                        "## 실행 체크리스트\n\n"
+                        "1. Confirm preconditions before modifying files or invoking external tools.\n"
+                        "2. Emit actionable error locations (`file:line`) on failure rather than continuing silently.\n"
+                        "3. Keep this leaf document self-contained (never chain links to other markdown files).\n\n"
+                        "Return directly to the calling playbook step once this procedure completes.\n",
                         encoding="utf-8",
                     )
                     created.append(f"modules/{mid}.md")
@@ -347,9 +447,15 @@ def _write_workflow_assets(
                 dest = plugin_dir / "principles" / f"{pid}.md"
                 if not dest.exists():
                     dest.parent.mkdir(parents=True, exist_ok=True)
+                    callers = ", ".join(_callers_for(norm)) or f"`{wf['id']}.{step['id']}`"
                     dest.write_text(
-                        f"---\nname: {p['title']}\nkind: principle\nwhen: {p['when']}\n---\n\n# {p['title']}\n\n"
-                        "State the decision criteria concisely so playbooks can apply this principle without ambiguity.\n",
+                        f"---\nname: {p['title']}\nkind: principle\nwhen: {p['when']}\n---\n\n"
+                        f"# {p['title']}\n\n"
+                        f"Decision criterion applied at: {callers}.\n\n"
+                        "## 판단 기준\n\n"
+                        f"1. **적용 조건**: {p['when']}\n"
+                        "2. **통과 기준**: Prefer verifiable evidence and deterministic exit status over prose assumptions.\n"
+                        "3. **실패 대응**: Halt progression immediately and route back to the declared `on_fail_goto` step.\n",
                         encoding="utf-8",
                     )
                     created.append(f"principles/{pid}.md")
@@ -454,13 +560,65 @@ def run(
 
         plugin_dir = target_repo / "source" / plugin["name"]
         plugin_dir.mkdir(parents=True, exist_ok=True)
-        core_meta = {
+        core_meta: dict[str, Any] = {
             "name": plugin["name"],
             "description": plugin["summary"],
             "author": {"name": plugin["author"]},
             "license": plugin.get("license", "MIT"),
             "keywords": plugin.get("keywords", []),
         }
+        hooks_spec = blueprint.get("hooks")
+        hook_modes: list[str] = []
+        if isinstance(hooks_spec, dict) and hooks_spec.get("modes"):
+            hook_modes = list(hooks_spec["modes"])
+            core_meta["hooks"] = hook_modes
+            hook_file = plugin_dir / "hooks" / "hook.py"
+            hook_file.parent.mkdir(parents=True, exist_ok=True)
+            hook_file.write_text(
+                HOOK_RUNNER_TEMPLATE.format(
+                    plugin_name=plugin["name"],
+                    purpose=hooks_spec.get("purpose", "Lifecycle hook enforcement."),
+                    modes_csv=", ".join(hook_modes),
+                    modes_repr=repr(tuple(hook_modes)),
+                ),
+                encoding="utf-8",
+            )
+            created.append("hooks/hook.py")
+
+        always_on_spec = blueprint.get("always_on")
+        if isinstance(always_on_spec, dict):
+            ao_lines = [f"# {always_on_spec['summary']}", ""]
+            ao_lines.extend(f"- {rule}" for rule in always_on_spec["rules"])
+            (plugin_dir / "always-on.md").write_text("\n".join(ao_lines) + "\n", encoding="utf-8")
+            created.append("always-on.md")
+
+        for ag in blueprint.get("agents", []):
+            ag_path = plugin_dir / "agents" / f"{ag['id']}.md"
+            ag_path.parent.mkdir(parents=True, exist_ok=True)
+            disallowed = ag.get("disallowed_tools") or (["write_file", "edit_file"] if ag.get("role", "read-only") != "worker" else [])
+            disallowed_line = f"disallowedTools: [{', '.join(disallowed)}]\n" if disallowed else ""
+            role_note = (
+                "Operate strictly read-only and report verifiable findings with exact file paths and line numbers."
+                if ag.get("role", "read-only") != "worker"
+                else "Execute only the assigned bounded task and verify all checks before reporting back."
+            )
+            ag_path.write_text(
+                f"---\nname: {ag['id']}\ndescription: {ag['description']}\nmodel: inherit\n{disallowed_line}---\n\n"
+                f"# {ag['id']}\n\n{role_note}\n",
+                encoding="utf-8",
+            )
+            created.append(f"agents/{ag['id']}.md")
+
+        for usk in blueprint.get("user_only_skills", []):
+            usk_path = plugin_dir / "skills" / usk["id"] / "SKILL.md"
+            usk_path.parent.mkdir(parents=True, exist_ok=True)
+            usk_path.write_text(
+                f"---\nname: {usk['id']}\ndescription: {usk['description']}\nuser-only: true\n---\n\n"
+                f"# {usk['id']}\n\n{usk['instructions']}\n",
+                encoding="utf-8",
+            )
+            created.append(f"skills/{usk['id']}/SKILL.md")
+
         (plugin_dir / "plugin.json").write_text(json.dumps(core_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         lib_dst = plugin_dir / "scripts" / "lib"
         lib_dst.mkdir(parents=True, exist_ok=True)
@@ -493,6 +651,7 @@ def run(
                 plugin_name=plugin["name"],
                 pilot_id=pilot_id,
                 pilot_scripts=pilot_scripts,
+                hook_modes=hook_modes,
             ),
             encoding="utf-8",
         )

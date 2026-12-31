@@ -15,7 +15,7 @@ Diagnose quantitative architectural flaws first, then migrate one pilot workflow
 - Gate commands:
 
 ```bash
-python3 <plugin-root>/scripts/audit_plugin.py --repo <repo> --json
+python3 <plugin-root>/scripts/audit_plugin.py --repo <repo> --emit-blueprint <refactor-blueprint.json> --json
 python3 <plugin-root>/scripts/gate_publish.py --repo <repo> --json
 ```
 

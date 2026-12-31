@@ -1,5 +1,10 @@
 # 변경 기록
 
+## 0.1.12 (2027-01-01)
+
+- RSI 12차: 공용 모듈 4종과 판단 원칙 7종 전체를 7축 설계 명세·안티패턴 대조표·풀스택 래퍼 규격·호스트 함정 체크리스트·AST 문장 스캔 성능 패턴·통과/실패 사례로 전면 심화 개편
+- RSI 12차: blueprint.schema.json·gate_blueprint.py·scaffold_plugin.py를 풀스택(hooks·always_on·agents·user_only_skills·호출 역참조 모듈·훅 계약 테스트)으로 확장하고, audit_plugin.py --emit-blueprint 레거시 자동 개편 설계표 추출 파이프라인 구현(65/65 통과)
+
 ## 0.1.11 (2027-01-01)
 
 - RSI 11차: gate_graph.py에 --rust-bin·CLONAMIC_GATE_GRAPH_BIN·플랫폼 바이너리 자동 탐지 하이브리드 듀얼 디스패치(Rust 그래프 + Python AST CLI/lib 보완, 부재 시 투명 Python 폴백) 연결 및 7시나리오 동등성·듀얼 디스패치 시험 추가(62/62 통과)
