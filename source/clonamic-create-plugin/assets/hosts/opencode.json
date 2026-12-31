@@ -9,6 +9,19 @@
   "extra": {
     "index.js": "opencode/index.js"
   },
+  "supports_agents": true,
+  "hooks": {
+    "config": "hooks/hooks.json",
+    "wrap": "always",
+    "command": "python3 -I ./hooks/hook.py {mode}",
+    "events": {
+      "session-start": {"event": "SessionStart"},
+      "prompt-submit": {"event": "Prompt"},
+      "stop": {"event": "Stop"},
+      "pre-tool": {"event": "ToolExecuteBefore"},
+      "post-tool": {"event": "ToolExecuteAfter"}
+    }
+  },
   "tools": {
     "subagent": "subagent",
     "question-card": "question",

@@ -6,6 +6,24 @@
     "path": ".antigravity-plugin/plugin.json",
     "fields": ["name", "version", "description", "author"]
   },
+  "supports_agents": true,
+  "always_on": {
+    "path": "rules/AGENTS.md",
+    "max_bytes": 24000
+  },
+  "hooks": {
+    "config": "hooks.json",
+    "root": "{plugin}",
+    "wrap": "matcher-only",
+    "command": "python3 -I ./hooks/hook.py {mode}",
+    "events": {
+      "session-start": {"event": "SessionStart"},
+      "prompt-submit": {"event": "PreInvocation"},
+      "stop": {"event": "Stop"},
+      "pre-tool": {"event": "PreToolUse"},
+      "post-tool": {"event": "PostToolUse"}
+    }
+  },
   "tools": {
     "subagent": "invoke_subagent",
     "question-card": "ask_question",

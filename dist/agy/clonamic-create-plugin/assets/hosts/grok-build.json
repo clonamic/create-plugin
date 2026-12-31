@@ -6,6 +6,17 @@
     "path": ".grok-plugin/plugin.json",
     "fields": ["name", "version", "description", "author", "license", "keywords"]
   },
+  "supports_agents": true,
+  "hooks": {
+    "config": "hooks/hooks.json",
+    "wrap": "always",
+    "command": "python3 -I \"${GROK_PLUGIN_ROOT}/hooks/hook.py\" {mode}",
+    "events": {
+      "stop": {"event": "Stop"},
+      "pre-tool": {"event": "PreToolUse"},
+      "post-tool": {"event": "PostToolUse"}
+    }
+  },
   "tools": {
     "subagent": "spawn_subagent",
     "question-card": "ask_user_question",

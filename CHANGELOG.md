@@ -1,5 +1,10 @@
 # 변경 기록
 
+## 0.1.7 (2026-12-31)
+
+- RSI 7차: hosts/*.json과 build_wrappers.py·gate_dist_validate.py를 확장해 hooks·always-on.md 상시규칙(24KB 상한 검증)·agents/*.md(Codex 자동 제외)·user-only 스킬의 5개 환경 자동 래퍼 빌드·검증을 완성
+- RSI 7차: 훅·상시규칙·서브에이전트·user-only 스킬을 모두 포함한 풀스택 플러그인의 agy --strict·claude·grok·OpenCode Node.js 런타임 검증 시험 2건 추가(53/53 통과)
+
 ## 0.1.6 (2026-12-31)
 
 - RSI 6차: gate_graph.py에 플레이북 bash 명령의 CLI 플래그 AST 정적 교차 검증(INVALID_CLI_FLAG)과 실제 소스 단일 사용 모듈 차단(SINGLE_USE_MODULE) 추가

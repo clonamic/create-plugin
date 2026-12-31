@@ -167,6 +167,77 @@ def run(repo: Path, *, dist_override: Path | None = None, skip_cli: bool = False
                     )
                 )
 
+            if not host.get("supports_agents", True) and (bundle / "agents").exists():
+                findings.append(
+                    Finding(
+                        code="UNSUPPORTED_AGENTS_PRESENT",
+                        severity="error",
+                        file=rel_path(bundle / "agents", repo),
+                        line=0,
+                        message=f"Host '{host_id}' does not support plugin agents/, but agents/ is present in dist/.",
+                        fix="Rebuild dist/ with build_wrappers.py so unsupported agents/ are omitted.",
+                    )
+                )
+
+            src_meta = json.loads((src / "plugin.json").read_text(encoding="utf-8"))
+            if src_meta.get("hooks") and isinstance(host.get("hooks"), dict):
+                events = host["hooks"].get("events", {})
+                if any(m in events for m in src_meta["hooks"]):
+                    hfile = bundle / host["hooks"]["config"]
+                    if not hfile.is_file():
+                        findings.append(
+                            Finding(
+                                code="DIST_HOOKS_MISSING",
+                                severity="error",
+                                file=rel_path(hfile, repo),
+                                line=0,
+                                message=f"Declared hooks config '{host['hooks']['config']}' is missing in bundle.",
+                                fix="Run build_wrappers.py to generate host-specific hook configuration.",
+                            )
+                        )
+                    else:
+                        try:
+                            json.loads(hfile.read_text(encoding="utf-8"))
+                        except json.JSONDecodeError as exc:
+                            findings.append(
+                                Finding(
+                                    code="DIST_HOOKS_INVALID_JSON",
+                                    severity="error",
+                                    file=rel_path(hfile, repo),
+                                    line=exc.lineno,
+                                    message=f"Malformed hooks JSON: {exc.msg}",
+                                    fix="Regenerate dist/ with build_wrappers.py.",
+                                )
+                            )
+
+            always_on_cfg = host.get("always_on")
+            if isinstance(always_on_cfg, dict) and (src / "always-on.md").is_file():
+                rfile = bundle / always_on_cfg["path"]
+                if not rfile.is_file():
+                    findings.append(
+                        Finding(
+                            code="DIST_ALWAYS_ON_MISSING",
+                            severity="error",
+                            file=rel_path(rfile, repo),
+                            line=0,
+                            message=f"Expected host rule file '{always_on_cfg['path']}' is missing.",
+                            fix="Run build_wrappers.py to map always-on.md to host rules.",
+                        )
+                    )
+                elif "max_bytes" in always_on_cfg:
+                    size = rfile.stat().st_size
+                    if size > always_on_cfg["max_bytes"]:
+                        findings.append(
+                            Finding(
+                                code="HOST_RULE_SIZE_EXCEEDED",
+                                severity="error",
+                                file=rel_path(rfile, repo),
+                                line=0,
+                                message=f"Rule file size {size}B exceeds host limit {always_on_cfg['max_bytes']}B.",
+                                fix="Keep always-on.md concise under the host rule byte cap.",
+                            )
+                        )
+
             if (repo / "LICENSE").is_file() and not (bundle / "LICENSE").is_file():
                 findings.append(
                     Finding(

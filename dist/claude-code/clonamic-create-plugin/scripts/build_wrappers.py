@@ -53,6 +53,36 @@ def _is_skipped_path(rel_parts: tuple[str, ...]) -> bool:
     return False
 
 
+def _build_hooks_payload(host: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any] | None:
+    declared_modes = meta.get("hooks", [])
+    hooks_cfg = host.get("hooks")
+    if not declared_modes or not isinstance(hooks_cfg, dict):
+        return None
+    events_map = hooks_cfg.get("events", {})
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    wrap_mode = hooks_cfg.get("wrap", "always")
+
+    for mode in declared_modes:
+        spec = events_map.get(mode)
+        if not spec:
+            continue
+        event_name = spec["event"]
+        handler = {"type": "command", "command": hooks_cfg["command"].replace("{mode}", mode)}
+        matcher = spec.get("matcher")
+        if wrap_mode == "matcher-only" and not matcher:
+            entry: dict[str, Any] = handler
+        else:
+            entry = {"hooks": [handler]}
+            if matcher:
+                entry["matcher"] = matcher
+        grouped.setdefault(event_name, []).append(entry)
+
+    if not grouped:
+        return None
+    root_key = hooks_cfg.get("root", "hooks").replace("{plugin}", meta["name"])
+    return {root_key: grouped}
+
+
 def _expected_hashes_in_memory(
     repo: Path,
     hosts: list[dict[str, Any]],
@@ -93,6 +123,8 @@ def _expected_hashes_in_memory(
             f"{k}: {json.dumps(v)}\n" for k, v in user_only_cfg.get("frontmatter", {}).items()
         )
         sidecar_cfg = user_only_cfg.get("file")
+        supports_agents = host.get("supports_agents", True)
+        always_on_dest = host.get("always_on", {}).get("path") if isinstance(host.get("always_on"), dict) else None
 
         for base_meta, file_map in zip(plugins_meta, source_files, strict=True):
             meta = dict(base_meta)
@@ -100,6 +132,11 @@ def _expected_hashes_in_memory(
             prefix = f"{host_id}/{meta['name']}"
 
             for rel_posix, raw_bytes in file_map.items():
+                if not supports_agents and rel_posix.startswith("agents/"):
+                    continue
+                if rel_posix == "always-on.md" and always_on_dest:
+                    expected_dist[f"{prefix}/{always_on_dest}"] = _sha256_bytes(raw_bytes)
+                    continue
                 out_bytes = raw_bytes
                 if rel_posix.startswith("skills/") and rel_posix.endswith("/SKILL.md"):
                     text = raw_bytes.decode("utf-8")
@@ -119,6 +156,12 @@ def _expected_hashes_in_memory(
             expected_dist[f"{prefix}/{host['manifest']['path']}"] = _sha256_bytes(
                 _dump_json(manifest_data).encode("utf-8")
             )
+
+            hooks_payload = _build_hooks_payload(host, meta)
+            if hooks_payload is not None:
+                expected_dist[f"{prefix}/{host['hooks']['config']}"] = _sha256_bytes(
+                    _dump_json(hooks_payload).encode("utf-8")
+                )
 
             for dest_rel, src_rel in host.get("extra", {}).items():
                 if src_rel not in extra_cache:
@@ -291,6 +334,15 @@ def _build_into(
             out_dir.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(src, out_dir, ignore=SKIP_PATTERNS, copy_function=shutil.copyfile)
 
+            if not host.get("supports_agents", True) and (out_dir / "agents").is_dir():
+                shutil.rmtree(out_dir / "agents")
+
+            always_on_cfg = host.get("always_on")
+            if isinstance(always_on_cfg, dict) and (out_dir / "always-on.md").is_file():
+                dest_rule = out_dir / always_on_cfg["path"]
+                dest_rule.parent.mkdir(parents=True, exist_ok=True)
+                (out_dir / "always-on.md").replace(dest_rule)
+
             for legal in ("LICENSE", "NOTICE"):
                 src_legal = repo / legal
                 if src_legal.is_file():
@@ -304,6 +356,12 @@ def _build_into(
             manifest_path = out_dir / host["manifest"]["path"]
             manifest_path.parent.mkdir(parents=True, exist_ok=True)
             manifest_path.write_text(_dump_json(manifest_data), encoding="utf-8")
+
+            hooks_payload = _build_hooks_payload(host, meta)
+            if hooks_payload is not None:
+                hooks_path = out_dir / host["hooks"]["config"]
+                hooks_path.parent.mkdir(parents=True, exist_ok=True)
+                hooks_path.write_text(_dump_json(hooks_payload), encoding="utf-8")
 
             for dest_rel, src_rel in host.get("extra", {}).items():
                 extra_src = repo / "hosts" / src_rel

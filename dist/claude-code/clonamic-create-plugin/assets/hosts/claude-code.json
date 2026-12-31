@@ -10,6 +10,19 @@
     "path": ".claude-plugin/marketplace.json",
     "format": "claude"
   },
+  "supports_agents": true,
+  "hooks": {
+    "config": "hooks/hooks.json",
+    "wrap": "always",
+    "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/hook.py\" {mode}",
+    "events": {
+      "session-start": {"event": "SessionStart"},
+      "prompt-submit": {"event": "UserPromptSubmit"},
+      "stop": {"event": "Stop"},
+      "pre-tool": {"event": "PreToolUse"},
+      "post-tool": {"event": "PostToolUse"}
+    }
+  },
   "tools": {
     "subagent": "Agent",
     "question-card": "AskUserQuestion",

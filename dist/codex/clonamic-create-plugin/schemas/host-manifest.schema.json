@@ -33,6 +33,30 @@
     "extra": {
       "type": "object"
     },
+    "supports_agents": {
+      "type": "boolean"
+    },
+    "always_on": {
+      "type": "object",
+      "required": ["path"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "max_bytes": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "hooks": {
+      "type": "object",
+      "required": ["config", "command", "events"],
+      "additionalProperties": false,
+      "properties": {
+        "config": { "type": "string", "minLength": 1 },
+        "root": { "type": "string", "minLength": 1 },
+        "wrap": { "type": "string", "enum": ["always", "matcher-only"] },
+        "command": { "type": "string", "minLength": 1 },
+        "events": { "type": "object" }
+      }
+    },
     "tools": {
       "type": "object",
       "required": ["subagent", "question-card", "todo-list"],
