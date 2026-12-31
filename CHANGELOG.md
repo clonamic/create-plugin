@@ -1,5 +1,10 @@
 # 변경 기록
 
+## 0.1.3 (2026-12-31)
+
+- RSI 3차: build_wrappers.py --check를 임시 디스크 복사 대신 인메모리 SHA-256 비교로 최적화해 전체 게이트 실행 시간을 166.89ms에서 135.74ms(-18.7%)로 단축
+- RSI 3차: 저장소 밖 독립 설치본 E2E 시험과 OpenCode index.js Node.js 런타임 등록·해제 검증 시험 2건 추가
+
 ## 0.1.2 (2026-12-31)
 
 - RSI 2차: gate_core_hygiene.py에 Python AST 문법·표준 라이브러리 전용 import 검사(NON_STDLIB_IMPORT), schemas/*.json 유효성 검사, 플레이북 단계별(S1..Sn) 개별 통과·실패 복구 경로 강제를 추가

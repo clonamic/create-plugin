@@ -8,7 +8,7 @@
     {
       "name": "clonamic-create-plugin",
       "source": "./dist/claude-code/clonamic-create-plugin",
-      "version": "0.1.2"
+      "version": "0.1.3"
     }
   ]
 }

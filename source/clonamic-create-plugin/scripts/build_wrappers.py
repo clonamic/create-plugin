@@ -15,7 +15,6 @@ import json
 import re
 import shutil
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -37,8 +36,116 @@ def _dump_json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return _sha256_bytes(path.read_bytes())
+
+
+def _is_skipped_path(rel_parts: tuple[str, ...]) -> bool:
+    if len(rel_parts) == 1 and rel_parts[0] == "plugin.json":
+        return True
+    for part in rel_parts:
+        if part in {"__pycache__", ".DS_Store"} or part.endswith((".pyc", ".pyo")):
+            return True
+    return False
+
+
+def _expected_hashes_in_memory(
+    repo: Path,
+    hosts: list[dict[str, Any]],
+    sources: list[Path],
+    version: str,
+    findings: list[Finding],
+) -> tuple[dict[str, str], dict[str, str], int]:
+    """Compute exact expected SHA-256 maps for dist/ and marketplaces without disk copies."""
+    expected_dist: dict[str, str] = {}
+    expected_mkt: dict[str, str] = {}
+    built_bundles = 0
+
+    legal_bytes: dict[str, bytes] = {}
+    for legal in ("LICENSE", "NOTICE"):
+        lp = repo / legal
+        if lp.is_file():
+            legal_bytes[legal] = lp.read_bytes()
+
+    plugins_meta: list[dict[str, Any]] = []
+    source_files: list[dict[str, bytes]] = []
+    for src in sources:
+        plugins_meta.append(json.loads((src / "plugin.json").read_text(encoding="utf-8")))
+        file_map: dict[str, bytes] = {}
+        for f in sorted(src.rglob("*")):
+            if not f.is_file():
+                continue
+            rel = f.relative_to(src)
+            if _is_skipped_path(rel.parts):
+                continue
+            file_map[rel.as_posix()] = f.read_bytes()
+        source_files.append(file_map)
+
+    extra_cache: dict[str, bytes] = {}
+    for host in hosts:
+        host_id = host["host"]
+        user_only_cfg = host["skill"]["user-only"]
+        fm_lines = "".join(
+            f"{k}: {json.dumps(v)}\n" for k, v in user_only_cfg.get("frontmatter", {}).items()
+        )
+        sidecar_cfg = user_only_cfg.get("file")
+
+        for base_meta, file_map in zip(plugins_meta, source_files, strict=True):
+            meta = dict(base_meta)
+            meta["version"] = version
+            prefix = f"{host_id}/{meta['name']}"
+
+            for rel_posix, raw_bytes in file_map.items():
+                out_bytes = raw_bytes
+                if rel_posix.startswith("skills/") and rel_posix.endswith("/SKILL.md"):
+                    text = raw_bytes.decode("utf-8")
+                    if USER_ONLY_LINE in text:
+                        out_bytes = text.replace(USER_ONLY_LINE, fm_lines, 1).encode("utf-8")
+                        if sidecar_cfg:
+                            skill_parent = rel_posix.rsplit("/", 1)[0]
+                            expected_dist[f"{prefix}/{skill_parent}/{sidecar_cfg['path']}"] = _sha256_bytes(
+                                sidecar_cfg["text"].encode("utf-8")
+                            )
+                expected_dist[f"{prefix}/{rel_posix}"] = _sha256_bytes(out_bytes)
+
+            for legal, lbytes in legal_bytes.items():
+                expected_dist[f"{prefix}/{legal}"] = _sha256_bytes(lbytes)
+
+            manifest_data = {k: meta[k] for k in host["manifest"]["fields"] if k in meta}
+            expected_dist[f"{prefix}/{host['manifest']['path']}"] = _sha256_bytes(
+                _dump_json(manifest_data).encode("utf-8")
+            )
+
+            for dest_rel, src_rel in host.get("extra", {}).items():
+                if src_rel not in extra_cache:
+                    extra_src = repo / "hosts" / src_rel
+                    if not extra_src.is_file():
+                        findings.append(
+                            Finding(
+                                code="EXTRA_ASSET_MISSING",
+                                severity="error",
+                                file=f"hosts/{src_rel}",
+                                line=0,
+                                message=f"Declared extra file 'hosts/{src_rel}' for host '{host_id}' does not exist.",
+                                fix=f"Create hosts/{src_rel} or remove the entry from hosts/{host_id}.json.",
+                            )
+                        )
+                        continue
+                    extra_cache[src_rel] = extra_src.read_bytes()
+                expected_dist[f"{prefix}/{dest_rel}"] = _sha256_bytes(extra_cache[src_rel])
+
+            built_bundles += 1
+
+        if "marketplace" in host:
+            rel_mkt = host["marketplace"]["path"]
+            payload = _build_marketplace_payload(host, plugins_meta, version)
+            expected_mkt[rel_mkt] = _sha256_bytes(_dump_json(payload).encode("utf-8"))
+
+    return expected_dist, expected_mkt, built_bundles
 
 
 def _tree_hashes(root: Path) -> dict[str, str]:
@@ -309,80 +416,74 @@ def run(repo: Path, *, out: Path | None, check: bool) -> tuple[list[Finding], di
         return findings, {"version": version, "hosts": len(hosts), "plugins": len(sources)}, False
 
     if check:
-        with tempfile.TemporaryDirectory(prefix="clonamic-build-check-") as tmp:
-            tmp_root = Path(tmp)
-            tmp_dist = tmp_root / "dist"
-            tmp_mkt = tmp_root / "mkt"
-            built, mkt_paths = _build_into(repo, hosts, sources, version, tmp_dist, tmp_mkt, findings)
-            if findings:
-                return findings, {"version": version, "bundles": built}, False
+        expected, expected_mkt, built = _expected_hashes_in_memory(repo, hosts, sources, version, findings)
+        if findings:
+            return findings, {"version": version, "bundles": built}, False
 
-            target_dist = (out.resolve() if out else repo / "dist")
-            expected = _tree_hashes(tmp_dist)
-            actual = _tree_hashes(target_dist)
+        target_dist = out.resolve() if out else repo / "dist"
+        actual = _tree_hashes(target_dist)
 
-            for rel_f in sorted(set(expected) | set(actual)):
-                if rel_f not in actual:
-                    findings.append(
-                        Finding(
-                            code="BUILD_DRIFT",
-                            severity="error",
-                            file=f"dist/{rel_f}",
-                            line=0,
-                            message="Expected built file is missing from dist/.",
-                            fix="Run build_wrappers.py to regenerate dist/.",
-                        )
+        for rel_f in sorted(set(expected) | set(actual)):
+            if rel_f not in actual:
+                findings.append(
+                    Finding(
+                        code="BUILD_DRIFT",
+                        severity="error",
+                        file=f"dist/{rel_f}",
+                        line=0,
+                        message="Expected built file is missing from dist/.",
+                        fix="Run build_wrappers.py to regenerate dist/.",
                     )
-                elif rel_f not in expected:
-                    findings.append(
-                        Finding(
-                            code="BUILD_DRIFT",
-                            severity="error",
-                            file=f"dist/{rel_f}",
-                            line=0,
-                            message="Unexpected stale file present in dist/.",
-                            fix="Run build_wrappers.py to clean and regenerate dist/.",
-                        )
+                )
+            elif rel_f not in expected:
+                findings.append(
+                    Finding(
+                        code="BUILD_DRIFT",
+                        severity="error",
+                        file=f"dist/{rel_f}",
+                        line=0,
+                        message="Unexpected stale file present in dist/.",
+                        fix="Run build_wrappers.py to clean and regenerate dist/.",
                     )
-                elif expected[rel_f] != actual[rel_f]:
-                    findings.append(
-                        Finding(
-                            code="BUILD_DRIFT",
-                            severity="error",
-                            file=f"dist/{rel_f}",
-                            line=0,
-                            message="Built file in dist/ differs from fresh source/ + hosts/ output.",
-                            fix="Run build_wrappers.py without hand-editing dist/.",
-                        )
+                )
+            elif expected[rel_f] != actual[rel_f]:
+                findings.append(
+                    Finding(
+                        code="BUILD_DRIFT",
+                        severity="error",
+                        file=f"dist/{rel_f}",
+                        line=0,
+                        message="Built file in dist/ differs from fresh source/ + hosts/ output.",
+                        fix="Run build_wrappers.py without hand-editing dist/.",
                     )
+                )
 
-            for rel_mkt in mkt_paths:
-                exp_file = tmp_mkt / rel_mkt
-                act_file = repo / rel_mkt
-                if not act_file.is_file() or _sha256(exp_file) != _sha256(act_file):
-                    findings.append(
-                        Finding(
-                            code="MARKETPLACE_DRIFT",
-                            severity="error",
-                            file=rel_mkt,
-                            line=0,
-                            message=f"Marketplace file '{rel_mkt}' is missing or out of sync with VERSION/hosts.",
-                            fix="Run build_wrappers.py to regenerate marketplace manifests.",
-                        )
+        for rel_mkt, exp_hash in expected_mkt.items():
+            act_file = repo / rel_mkt
+            if not act_file.is_file() or _sha256(act_file) != exp_hash:
+                findings.append(
+                    Finding(
+                        code="MARKETPLACE_DRIFT",
+                        severity="error",
+                        file=rel_mkt,
+                        line=0,
+                        message=f"Marketplace file '{rel_mkt}' is missing or out of sync with VERSION/hosts.",
+                        fix="Run build_wrappers.py to regenerate marketplace manifests.",
                     )
+                )
 
-            return (
-                findings,
-                {
-                    "mode": "check",
-                    "version": version,
-                    "hosts": len(hosts),
-                    "plugins": len(sources),
-                    "bundles": built,
-                    "files_compared": len(expected),
-                },
-                False,
-            )
+        return (
+            findings,
+            {
+                "mode": "check",
+                "version": version,
+                "hosts": len(hosts),
+                "plugins": len(sources),
+                "bundles": built,
+                "files_compared": len(expected),
+            },
+            False,
+        )
 
     dist_root = out.resolve() if out else repo / "dist"
     mkt_root = dist_root.parent if out else repo
